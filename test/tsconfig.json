@@ -1,6 +1,12 @@
 {
   "extends": "../tsconfig.json",
-  "include": ["unit/**/*.ts", "browser/**/*.ts", "compare/**/*.ts", "../src/**/*.ts"],
+  "include": [
+    "unit/**/*.ts",
+    "node/**/*.ts",
+    "browser/**/*.ts",
+    "compare/**/*.ts",
+    "../src/**/*.ts"
+  ],
   "compilerOptions": {
     "allowImportingTsExtensions": true,
     "types": ["bun"]
