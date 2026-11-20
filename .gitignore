@@ -5,3 +5,4 @@ dist/
 test/.fixtures/
 test/.runs/
 test/browser/.out/
+.env
