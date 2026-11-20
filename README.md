@@ -1,28 +1,84 @@
 # video-to-prompt
 
-Distill a narrated screen recording into an **agent-ready prompt package**: the keyframes that
-matter, contact sheets with what changed outlined, a timed transcript, and a `report.md` written
-for a model to read. It puts evidence first and everything on one timeline, and every path is
-relative, so the folder moves as one unit.
+Turn any recording into an **agent-ready prompt package**: a call, a narrated screen recording, a
+voice memo, a screen capture. Out comes a speaker-labelled transcript, the keyframes that matter,
+contact sheets with what changed outlined, and a `report.md` written for a model to read. It puts
+evidence first and everything on one timeline, and every path is relative, so the folder moves as
+one unit.
 
-Feed it the clips your OS screen recorder (or MediaRecorder) produced; hand the resulting folder
-to a coding agent. The report opens with the 3–6 frames that carry the most evidence, each paired
-with the line said over it. The contact sheets cover the whole recording at a fraction of the
-tokens, and the timeline puts every spoken line next to the frame that shows it.
+Three ways in, one pipeline and one format (`video-to-prompt/2`):
 
-**Browser-only.** Frames decode through WebCodecs (via [mediabunny](https://mediabunny.dev),
-loaded on first use), with `<video>` seek-stepping as the fallback; audio goes through
-mediabunny and `OfflineAudioContext`. There is no Node path. It handles the inputs that fight
-back: iOS Safari's reluctant decoders, MediaRecorder webm with no duration and no cues, and
-Android pickers that hand over files with no MIME type.
+- **`vtp`**, the CLI: a file on disk in, the folder out. Transcribes with Deepgram, reads frames
+  with ffmpeg. For agents and terminals.
+- **`@dested/video-to-prompt/node`**: the same thing as a library, plus a server helper that mints
+  short-lived Deepgram tokens for browsers.
+- **`@dested/video-to-prompt`**, the browser entry: WebCodecs (via
+  [mediabunny](https://mediabunny.dev), loaded on first use) with `<video>` seek-stepping as the
+  fallback. It handles the inputs that fight back: iOS Safari's reluctant decoders, MediaRecorder
+  webm with no duration and no cues, Android pickers that hand over files with no MIME type.
 
-## Install
+## The `vtp` CLI
+
+```sh
+vtp call.mp4 --terms "Steven,DaySmart,LUCY" --json      # a call: who said what, plus what was shared
+vtp part1.webm part2.webm -o ./bug-report                # several takes, laid end to end on one clock
+vtp memo.m4a --no-frames                                 # audio only: transcript and report
+vtp name ./call-vtp 1=Sal 2=Steven                       # name the voices (never re-bills)
+vtp doctor                                               # ffmpeg, canvas, the key, the cache
+```
+
+It reads anything ffmpeg reads (mp4, mov, mkv, webm, m4a, wav, mp3, flac, ogg). Progress goes to
+stderr; `--json` prints one result object on stdout (`ok`, `out`, `report`, duration, frames,
+lines, speakers, transcriber, Deepgram request ids, billed minutes, wall time). Exit codes: 0 done,
+1 failed, 2 bad usage, 3 something missing (ffmpeg, `@napi-rs/canvas`, the key), 130 interrupted.
+Every error says what to do next. `vtp <command> --help` covers each command.
+
+- **Transcription**: Deepgram's most accurate pre-recorded model (`nova-3`), one request per file
+  so voices are numbered across the whole recording, with diarization, smart formatting,
+  utterances and keyterm prompting (`--terms`). The audio goes up as 16 kHz mono FLAC. Recordings
+  are kept out of Deepgram's model-improvement program unless you pass `--share-audio`.
+- **The key**: `DEEPGRAM_API_KEY` from the environment, else the `.env` beside this package (found
+  from where the code lives, never the working directory). Never printed; `vtp doctor` shows a
+  fingerprint.
+- **Cache**: answers are kept by the file's content hash and the exact request, in
+  `$VTP_CACHE_DIR` or `~/.cache/video-to-prompt`. A re-run with the same options never bills
+  twice; `--no-cache` forces a fresh one.
+- **Voices** are numbered by talk time (S1 spoke the most). `vtp name <folder> 1=Name` rewrites the
+  report, transcripts and `recording.json` with names, without transcribing again.
+- **Output**: `--out`, else `$VTP_OUT_DIR/<title>`, else `./<title>-vtp`. A previous `vtp` folder
+  there is replaced; anything else is refused. The source video is symlinked in at
+  `rec-NN/walkthrough.<ext>` (`--video copy|none`).
+- **Speed**: the picture is read while the words are transcribed. A 37-minute 1080p call takes
+  about a minute and a half.
+
+Install from a checkout: `bun install`, then put a two-line wrapper on your PATH
+(`exec bun /path/to/video-to-prompt/src/cli/vtp.ts "$@"`), or `npm i -g @dested/video-to-prompt`
+(then also `npm i -g @napi-rs/canvas` for frames).
+
+## Install (library)
 
 ```sh
 bun add @dested/video-to-prompt
 ```
 
-## Quick start
+## Node
+
+```ts
+import { distillFiles, rebuildFolder } from '@dested/video-to-prompt/node'
+
+const result = await distillFiles(['/recordings/call.mp4'], {
+  out: '/tmp/call-vtp',
+  deepgram: { keyterms: ['Steven', 'DaySmart'], language: 'en' },
+  onProgress: (e) => console.error(e),
+})
+rebuildFolder('/tmp/call-vtp', [{ id: 1, name: 'Sal' }])
+```
+
+Needs ffmpeg/ffprobe on PATH (or `VTP_FFMPEG`/`VTP_FFPROBE`) and, for frames,
+`@napi-rs/canvas` (an optional peer: prebuilt Skia, no system libraries). Contact sheets and
+keyframe crops are drawn by the same layout code as the browser's (`sheet.ts`, `keeperRegion`).
+
+## Browser quick start
 
 ```ts
 import { distill } from '@dested/video-to-prompt'
@@ -40,10 +96,36 @@ const result = await distill(
 // result.report is the report.md text; upload / zip / hand off as you like.
 ```
 
-### With transcription
+### Transcription in the browser (Deepgram)
 
-The library decodes narration to 16 kHz mono Float32 and hands it to whatever speech engine you
-plug in. `encodeWav` wraps the samples in the one container every speech API accepts. Whatever the
+Never ship a Deepgram key to a browser. Your server trades its key for a short-lived token, and
+the browser asks for one right before each upload:
+
+```ts
+// server (any route your app has)
+import { mintDeepgramToken } from '@dested/video-to-prompt/node'
+export async function GET() {
+  const key = process.env.DEEPGRAM_API_KEY
+  if (!key) return new Response('DEEPGRAM_API_KEY is not set', { status: 500 })
+  return Response.json(await mintDeepgramToken(key, { ttlSeconds: 60 }))
+}
+
+// browser
+import { deepgramTranscriber, distill } from '@dested/video-to-prompt'
+const transcriber = deepgramTranscriber({
+  fetchToken: async () => (await (await fetch('/api/deepgram-token')).json()).token,
+  keyterms: ['Steven', 'DaySmart'],
+})
+const result = await distill(clips, { title, transcriber })
+```
+
+The same mapping (Deepgram words → lines, voices ranked by talk time) serves the CLI, the browser
+and a host re-reading a stored response (`transcriptFromDeepgram(parseDeepgram(json))`).
+
+### Any other engine
+
+The library decodes narration to 16 kHz mono Float32 and hands it to whatever `Transcriber` you
+plug in; `encodeWav` wraps the samples in the one container every speech API accepts. Whatever the
 engine returns is checked against the audio it claims: a line over a window with nothing audible,
 or a stock phrase ("Thank you.") claiming seconds where nothing stands out of the room, is dropped
 (`dropUnheard`, also exported for servers that transcribe on their own).
@@ -51,9 +133,9 @@ or a stock phrase ("Thank you.") claiming seconds where nothing stands out of th
 ```ts
 import { distill, encodeWav, type Transcriber } from '@dested/video-to-prompt'
 
-const whisperViaMyServer: Transcriber = {
-  id: 'groq', // stored in recording.json
-  label: 'Whisper large-v3 (Groq)', // what the report says wrote the words
+const myEngine: Transcriber = {
+  id: 'my-engine', // stored in recording.json
+  label: 'My engine v2', // what the report says wrote the words
   run: async (audio, { signal }) => {
     const res = await fetch('/api/transcribe', { method: 'POST', body: encodeWav(audio), signal })
     if (!res.ok) return null // null = ship without words, never fail the run
@@ -65,7 +147,7 @@ const whisperViaMyServer: Transcriber = {
 
 const result = await distill(clips, {
   title,
-  transcriber: whisperViaMyServer,
+  transcriber: myEngine,
   // Optional cleanup pass: same number of lines back, text only, timings untouched.
   polish: async (segments) => cleanUpNouns(segments),
   report: {
@@ -88,6 +170,7 @@ const result = await distill(clips, {
 | `report.narrationBy` / `report.intro` / `report.videoPath` |            | Who wrote the log, the opening sentence, and where a take's video lives when it isn't `rec-NN/<file>`                                           |
 | `report.cuts`                                              |            | Stretches removed after recording (`{ fromMs, toMs, reason? }` on the walkthrough's clock). Left out of the report and marked ✂ in the timeline |
 | `report.captions`                                          |            | One-sentence frame captions by path, written by a model. Printed as `shows:` and labelled as a model's reading                                  |
+| `report.speakerHint`                                       |            | Said after the voices line while some voice is unnamed: how this reader names them                                                              |
 
 ## The output package
 
@@ -103,7 +186,8 @@ rec-01/
 rec-02/ …            one folder per clip, laid end to end on one clock
 ```
 
-`report.md` has three parts:
+`report.md` opens with who spoke and how much (`Voices: Sal (S1, 62%), Steven (S2, 38%)`) and has
+these parts:
 
 - **Start here.** The 3–6 frames that carry the most evidence, in time order. Every complaint
   line ("but the total is still wrong") gets its best frame first, then the final state, then
@@ -112,14 +196,17 @@ rec-02/ …            one folder per clip, laid end to end on one clock
 - **Contact sheets.** Nine keyframes per image at ~660 px tiles, where UI text still reads. Each
   tile is captioned with its number and walkthrough time (and how long it lasted, if it didn't).
   A magenta outline marks the region that changed since the tile before it.
+- **Sections** (long recordings only). A call never goes quiet, so a long recording gets a heading
+  every few minutes, at a turn, a pause or a new screen, listed up top with each one's lines and
+  frames.
 - **Timeline.** One line per frame with a description, each spoken line indented under the frame
-  showing when it began, with a `→` to a better frame when one exists. Long silent runs collapse,
-  and 15 s silences start a new chapter.
+  showing when it began, with a `→` to a better frame when one exists. Lines carry their voice
+  (`S1:`, or a name once given). Long silent runs collapse, and 15 s silences start a new section.
 
 ## How keyframes are chosen
 
-A candidate every 250 ms (WebCodecs decodes sequentially, so cadence is nearly free) or every
-1 s (seek-stepping pays a full decode per candidate). Each candidate becomes a 160-column luma
+A candidate every 250 ms (WebCodecs and ffmpeg decode sequentially, so cadence is nearly free) or
+every 1 s (seek-stepping pays a full decode per candidate). Each candidate becomes a 160-column luma
 signature (160×90 at 16:9, ~12 px cells at 1080p). A pure `Selector` decides which candidates
 to keep:
 
@@ -135,13 +222,20 @@ to keep:
    candidate inside it that differs most from the last keyframe. People narrate what they're
    looking at, even a change too small for rule 1.
 5. **The ending is always shown**, and a slowly drifting screen still gets a frame every 15 s.
-6. **A busy-cell mask.** Cells that keep changing in small ways (a clock, a spinner, a
-   recorder's own live caption) heat up and drop out of every comparison until they cool.
-7. **A budget.** 40 frames per minute, clamped to 150–600; past it the least-changed frame goes,
-   never the first, the last, or a narration frame.
+6. **A page is read once.** A second, finer grid places scrolled views on a page; a view is new
+   only for rows no keyframe shows, and a passage scrolled back to costs nothing.
+7. **Busy cells and video drop out.** Cells that keep changing in small ways (a clock, a
+   spinner, a live caption) heat up and drop out of every comparison until they cool; blocks that
+   change step after step (a webcam tile, a clip playing) are found as video and left out while
+   they move. With the whole take in hand (the node entry), outlines that keep flipping (a call
+   app's active-speaker border) are left out too (`chronicOutlines`).
+8. **No cap.** A frame is kept because it shows something, never dropped for count (a `budget`
+   exists for callers that want one).
 
-Only the keepers are ever JPEG-encoded, and the extractor holds at most a couple of full frames
-at once.
+Only the keepers are ever JPEG-encoded. The browser holds at most a couple of full frames at once;
+the node entry reads every candidate's signature in one ffmpeg pass, replays the Selector, then
+decodes only the keepers in a second pass with the same filter chain, so the frame it cuts is
+exactly the one that was judged.
 
 ## Pieces, exported individually
 
@@ -150,6 +244,9 @@ live recorder can share the same signature and selection rules.
 
 | Export                                                                           | Does                                                                                                          |
 | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `distillWith(clips, platform, opts)`                                             | the pipeline over any `MediaPlatform` (the browser's is `browserPlatform()`; the node entry brings ffmpeg's)  |
+| `deepgramTranscriber({ fetchToken \| apiKey, keyterms?, language? })`            | the built-in speech engine; `transcriptFromDeepgram`/`linesFromWords` are its mapping, pure                   |
+| `speakerStats` / `nameSpeakers` / `speakerTag`                                   | voices: talk time per rank, names given after the fact                                                        |
 | `probeClip(file, { poster? })`                                                   | duration / dimensions / has-video / poster still, container-first                                             |
 | `extractFrames(file, durationMs, { narration?, engine? })`                       | keyframes plus their JPEGs, the engine used and the cadence                                                   |
 | `openFrameSource(file)`                                                          | the decoder underneath: WebCodecs with a mid-stream fallback to seeking                                       |
@@ -168,16 +265,18 @@ live recorder can share the same signature and selection rules.
 
 `recording.json` and `MANIFEST.txt` carry `format: video-to-prompt/2`. Format 2 only adds
 fields: frame `change` boxes, `held` and `transient`, the `narration` and `end` frame reasons,
-`sampling`, `transcriberLabel`, `polished`, `tlMs` on moved frames and lines, and `tMs` on events.
+`sampling`, `transcriberLabel`, `polished`, `tlMs` on moved frames and lines, `tMs` on events, and
+(1.4) `speakers` (`[{ id, name?, talkMs }]`) and `transcriberRequestId`.
 It also changes what `dist` counts (cells of the 160-column luma grid). A reader of format 1 keeps
 working, and `readRecordingJson` reads both: a server holding only the files can rebuild
 `report.md` with `buildReport`, and a format 1 take never claims "most of the screen changed".
 
 ## Constraints worth knowing
 
-- **Memory order is load-bearing.** Audio is decoded and released before a single frame is
-  extracted; overlapping the two is what kills a phone tab. `distill` handles this; keep the
-  discipline if you compose the stages yourself.
+- **Memory order is load-bearing in the browser.** Audio is decoded and released before a single
+  frame is extracted; overlapping the two is what kills a phone tab. `distill` handles this; keep
+  the discipline if you compose the stages yourself. The node platform says `audioFirst: false`
+  and overlaps them on purpose.
 - **Keyframes are best-effort.** A decoder that refuses both engines costs the walkthrough its
   stills, never the walkthrough: video, transcript and report still ship.
 - **Timings are sacred.** The polish hook may only rewrite text; a response with a different
@@ -188,7 +287,8 @@ working, and `readRecordingJson` reads both: a server holding only the files can
 ```sh
 bun install
 bun run typecheck        # src, then the tests
-bun run test             # unit tests: signature, selector, report goldens
+bun run test             # unit tests (signature, selector, report goldens, Deepgram mapping) + node (CLI, ffmpeg end to end)
+bun run vtp -- --help    # the CLI from source
 bun test/browser/fixtures.ts   # build the synthetic fixture app recording (needs ffmpeg)
 bun test/browser/eval.ts       # run distill in headless Chromium over the fixtures and score it
 ```

@@ -170,3 +170,90 @@ writes a static page per take: source video, old frame and new frame at the same
 timeline, a per-minute grid. zod is a devDependency for its parser only.
 **Rejected:** a published artifact (corpus takes carry other people's faces and private docs;
 the pages stay on disk).
+
+## 2026-11-20 — Transcription is built in: Deepgram nova-3 (supersedes 2026-08-06 "plug points, not features")
+
+**Why:** a session handed a 37-minute call had no path here at all and would have hand-rolled ffmpeg
+plus some STT. Sal: "it should use deepgram or something, the highest quality". `deepgramTranscriber`
+is the default engine for the CLI and one call away in the browser. nova-3 is Deepgram's most
+accurate pre-recorded model as of today (Flux is streaming-only). One request per file, so the
+diarizer numbers voices across the whole recording (Handback's chunked requests number them per
+chunk); `diarize_model=latest` (v2), smart_format, utterances, keyterms. The `Transcriber` interface
+stays, so any engine still plugs in. Never Groq (Sal, 2026-10-15).
+**Rejected:** chunked requests (chunk-local speaker ids), sending the mp4 (the CLI sends 16 kHz
+mono FLAC: 48 kHz bought nothing on this call; a 3-minute A/B gave the same two voices plus a
+spurious 0-second third), a second engine now.
+
+## 2026-11-20 — Never a long-lived key in a browser: short-lived Deepgram tokens
+
+**Why:** the browser path needs Deepgram without shipping the key. Deepgram's `POST /v1/auth/grant`
+issues a JWT (Bearer, ≤ 3600 s) that works for pre-recorded `/v1/listen`, and the API answers CORS
+preflights. `deepgramTranscriber({ fetchToken })` asks for one right before each upload;
+`mintDeepgramToken` lives on the node entry for the host's server.
+**Rejected:** proxying the audio through the host (doubles the upload; offered as the host's choice,
+not the default), a key in the browser.
+
+## 2026-11-20 — Recordings stay out of Deepgram's model-improvement program by default
+
+**Why:** these are private calls with third parties. `mip_opt_out=true` unless `--share-audio`;
+Deepgram's 2026-03-05 changelog says opting out no longer changes pay-as-you-go/Growth rates.
+
+## 2026-11-20 — zod is a runtime dependency (supersedes 2026-10-15 "zod in the library" rejection)
+
+**Why:** Sal's rule is zod at every boundary, and the library now has real ones: Deepgram responses,
+the grant endpoint, ffprobe output, CLI args. `readRecordingJson` stays zod-free and tolerant on
+purpose (it reads every shape the format ever produced, and drops what doesn't fit rather than
+refusing).
+
+## 2026-11-20 — A node entry on ffmpeg + @napi-rs/canvas, not headless Chromium
+
+**Why:** the CLI must run on any recording with no browser around. ffmpeg decodes everything the
+browser can and more (mkv, mov, odd audio); @napi-rs/canvas is prebuilt Skia with no system libs,
+so contact sheets and keyframe crops share the browser's layout code (`sheet.ts`, `keeperRegion`)
+and come out the same. Two ffmpeg passes run the same filter chain (`fps=…:round=up`, the frame on
+screen at each step, as the WebCodecs engine picks it): pass one reads every candidate's two
+signature grids, the Selector replays them once the transcript is in, pass two decodes only the
+keepers, selected by candidate number, so the frame cut is exactly the frame judged. `distill`'s
+orchestration is shared through `distillWith(clips, platform)`; the node platform says
+`audioFirst: false` and reads the picture while the words are transcribed. Bun and Node produce
+byte-identical output. Canvas is an optional peer, loaded only for frames, so browser consumers
+never install a native binary.
+**Rejected:** driving headless Chromium (a browser download per machine, slower, flakier, and the
+WebCodecs path is already proven by the eval harness), a forked Selector/report for node, piping
+full frames for every candidate (75 GB through a pipe for 37 minutes), seek-per-keeper extraction
+(the frame after a seek can differ from the frame judged on VFR files).
+
+## 2026-11-20 — A call's speaker border is found offline and left out
+
+**Why:** on the first real call (Sal's 2026-11-20 devlog, 37 min), the noise frames were not faces:
+they were the call app's green active-speaker border, a thin rectangle that flips every time
+someone starts talking, so nearly every line said earned a frame of the same gallery.
+`chronicOutlines` (pure) finds it over the whole take: a step's change region that is wide, tall,
+hollow and nearly all edge, repeated 3+ times within ±2 minutes, grown a cell. The node path passes
+it to `Selector.push` as `hint.ignore`; absent, the Selector is unchanged (fixture eval identical:
+9/9 states, 11 frames, 0 noise, same as HEAD). On that call: 465 → 443 frames, the gallery
+stretches 38 → 26 (about ten of those are real window switches). Left: the first seconds of a
+call (before a webcam is learned as video) and the border of a small strip tile, which merges with
+the face moving inside it (~15 frames); a four-sides-lit test for those bought nothing and was
+dropped.
+**Rejected:** "sparse" alone as the outline test (values changing in a form are sparse too: it
+masked customer-record switches until the edge test went in), dropping narration frames for
+multi-voice recordings (a pair-debugging walkthrough needs them), tuning the online video rule
+(needs the corpus, and a still face isn't the problem).
+
+## 2026-11-20 — Transcripts are cached by content hash; the source video is linked, not copied
+
+**Why:** "a re-run never pays Deepgram twice". The raw response is kept (keyed by the file's
+sha256 and the exact request), so a better word-to-line mapping still applies to an old answer.
+The cache is the CLI's own state dir (`$VTP_CACHE_DIR`, else XDG, else `~/.cache/video-to-prompt`).
+`rec-NN/walkthrough.<ext>` is a symlink by default: the path contract holds without copying a
+300 MB file; `--video copy` for a folder that must travel.
+
+## 2026-11-20 — Voices are named after the fact; long reports get sections
+
+**Why:** a diarizer numbers voices, a reader wants names, and re-transcribing to fix a label would
+re-bill. `RecordingMeta.speakers` (`{ id, name?, talkMs }`, format 2, additive) carries them;
+`vtp name <folder> 1=Sal` rewrites everything from recording.json. A call never goes quiet, so the
+15 s silence rule gave a 37-minute call one section; long recordings now break every ~4 minutes at
+a turn, pause or new screen (never in the last minute), headed by the first substantive line, and
+listed up top under "Sections".

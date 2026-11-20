@@ -1,16 +1,23 @@
 # video-to-prompt — CliffNotes
 
 > Living map of the project. Read this before any coding session.
-> Last updated: 2026-10-15. Why → `decisions.md` · log → `updates.md`.
+> Last updated: 2026-11-20. Why → `decisions.md` · log → `updates.md`.
 
 ## What this is
 
-A browser-only TypeScript library that distills already-recorded, narrated screen recordings
-into an agent-ready prompt package: keyframes chosen for evidence, contact sheets with what
-changed outlined, a timed transcript (via a pluggable speech engine), and a
-`report.md`/`MANIFEST.txt` pair written for a model (Opus 5.5) to read. Format
-`video-to-prompt/2`. Extracted 2026-08-06 from Handback's `src/lib/capture/`; v2 (2026-10-15)
-is meant to become Handback's only pipeline (see Status).
+Turns any recording (a call, a narrated screen recording, a voice memo) into an agent-ready
+prompt package: a speaker-labelled transcript (Deepgram nova-3, built in), keyframes chosen for
+evidence, contact sheets with what changed outlined, and a `report.md`/`MANIFEST.txt` pair
+written for a model (Opus 5.5) to read. Format `video-to-prompt/2`. Three ways in, one pipeline:
+the **`vtp` CLI** (any file on disk, ffmpeg + @napi-rs/canvas), the **node entry**
+`@dested/video-to-prompt/node`, and the **browser entry** `.` (WebCodecs/canvas). Extracted
+2026-08-06 from Handback's `src/lib/capture/`; v2 (2026-10-15) is meant to become Handback's
+only pipeline (see Status); 1.4 (2026-11-20) adds transcription, the CLI and the node entry.
+
+**`vtp` is installed in WSL** as `~/.local/bin/vtp` (`exec bun /w/code/video-to-prompt/src/cli/vtp.ts`,
+like `board`). Any agent handed a recording runs `vtp <file> --json`. The Deepgram key is
+`DEEPGRAM_API_KEY` in this repo's `.env` (gitignored, from Sal's `keys` vault, fp 9606a1f9a577);
+transcripts are cached in `~/.cache/video-to-prompt`.
 
 Public repo **github.com/dested/video-to-prompt**; npm name **`@dested/video-to-prompt`**
 (1.1.4 prepared, not yet published: needs Sal's `npm login`). Until then consumers install the
@@ -20,31 +27,52 @@ main with `dist/` force-added, because bun won't run `prepare` for git deps.
 ## Quick Reference
 
 - **Type-check:** `bun run typecheck` (src, then `test/tsconfig.json` over tests + harness). Must pass
-- **Unit tests:** `bun run test` (`bun test test/unit`): signature, Selector scenarios, report goldens
-  (snapshots in `test/unit/__snapshots__/`; refresh with `--update-snapshots`, then READ the diff)
+- **Tests:** `bun run test` (`bun test test/unit test/node`): signature, Selector scenarios, report
+  goldens (snapshots in `test/unit/__snapshots__/`; refresh with `--update-snapshots`, then READ the
+  diff), Deepgram mapping/transcriber (fake fetch), voices, sections, outlines; `test/node`: CLI exit
+  codes, `vtp name`, and an ffmpeg end-to-end (skipped without ffmpeg)
+- **CLI from source:** `bun run vtp -- <file> --json` or the installed `vtp`; `vtp doctor` checks
+  ffmpeg, canvas, the key (fingerprint) and the cache
+- **Selector replay over a real file:** dump with the node path (`readSignatures`), replay with
+  `replaySelector` (src/node/frames.ts) — a 37-min call replays in ~30 s, no ffmpeg needed after the dump
 - **Build:** `bun run build` → `dist/` (ESM + d.ts via tsc, `.js` imports, loads under bare Node)
 - **Fixture eval:** `bun test/browser/fixtures.ts` (needs ffmpeg) once, then
   `bun test/browser/eval.ts [--ref HEAD --label v1] [--ref '' --label v2]`: headless Chromium,
-  states caught vs ground truth, noise frames, wall time. Outputs in `test/.runs/<label>/`
+  states caught vs ground truth, noise frames, wall time. Outputs in `test/.runs/<label>/`.
+  Bar: 9/9 states, 11 frames, 0 noise (HEAD and 1.4 agree)
 - **Rule tuning without a browser:** `bun test/browser/sigdump.ts …` dumps signature streams to
   `test/.runs/sig/`; `bun test/browser/tune.ts <file.sig> --truth … --narration …` replays Selector
 - **Format:** `bun run prettier` (no semicolons, single quotes, width 100, matches Handback)
 
 ## Stack
 
-TypeScript (strict + `noUncheckedIndexedAccess`) · one runtime dep, **mediabunny** (`^1.61.0`,
-always dynamic-imported) · browser APIs (WebCodecs, `<video>`, canvas, `OfflineAudioContext`,
-`createImageBitmap`). No DOM at module scope, so it imports cleanly under SSR. devDeps:
-typescript, @types/bun, playwright-core (eval harness), prettier, rimraf.
+TypeScript (strict + `noUncheckedIndexedAccess`) · runtime deps **mediabunny** (`^1.61.0`, always
+dynamic-imported) and **zod** (Deepgram, ffprobe, CLI boundaries) · optional peer
+**@napi-rs/canvas** (node entry only, dynamic-imported for frames) · browser APIs (WebCodecs,
+`<video>`, canvas, `OfflineAudioContext`, `createImageBitmap`) · node entry: ffmpeg/ffprobe
+(`VTP_FFMPEG`/`VTP_FFPROBE` override). No DOM at module scope, so `.` imports cleanly under SSR.
+devDeps: typescript, @types/bun, @napi-rs/canvas, playwright-core (eval harness), prettier, rimraf.
 
 ## Directory structure
 
 ```
 src/
-  index.ts       Public surface, the only file consumers import from
-  distill.ts     THE orchestrator: clips in → file set out; Transcriber (id + label)/Polisher plug
-                 points (a transcriber may return { segments, label }); options sheetWidth,
-                 frameEngine, includeVideo, keyframes
+  index.ts       Browser entry (`.`): the public surface
+  distill.ts     THE orchestrator: `distillWith(clips, MediaPlatform)` (describe/probe/decodeAudio/
+                 extractFrames/makeGrids/video/hash, `audioFirst`); `distill` = browserPlatform.
+                 Transcriber (id + label, run gets `clip.hash`)/Polisher plug points (a transcriber
+                 may return { segments, label, speakers, requestId }); DistillOutput.order maps
+                 takes → clips
+  deepgram.ts    Built-in engine, browser-safe: deepgramParams (nova-3, diarize_model=latest,
+                 smart_format, utterances, keyterms, mip_opt_out), zod response schema,
+                 linesFromWords (turn/pause/sentence breaks, ranks by talk time),
+                 transcriptFromDeepgram, deepgramTranscriber({ apiKey | fetchToken, cached,
+                 onResponse, onHeard, encode }), mintDeepgramToken (exported from ./node only)
+  speakers.ts    speakerStats, rankByTalk, speakerTag (name or S1), nameSpeakers
+  outline.ts     chronicOutlines: offline mask of outlines that keep flipping (call speaker border),
+                 fed to Selector.push(…, { ignore })
+  sheet.ts       DOM-free contact-sheet layout + drawing over a structural SheetContext<I>
+                 (grids.ts and node/canvas.ts both draw through it)
   types.ts       FORMAT = 'video-to-prompt/2' + the recording shapes (Recording, RecordingMeta,
                  RecordingFrame with change/held/transient, FrameBox, TranscriptSegment, Session…)
   probe.ts       Container-first probe via mediabunny (duration, size, poster via WebCodecs);
@@ -60,11 +88,12 @@ src/
   frames.ts      extractFrames: candidates (250 ms webcodecs / 1 s seek) → signature → Selector;
                  only keepers become JPEGs. candidateTimes, frameBudget (deprecated cap)
   keeper.ts      Keeper: the Selector's three slots + JPEG encode (whole screen ≤1920, detail
-                 crop ≤1600 from a ≤3840 hold), detailCrop, toRecordingFrame. Shared by both
+                 crop ≤1600 from a ≤3840 hold), keeperRegion/holdSize (shared with node),
+                 detailCrop, toRecordingFrame. Shared by both
   live.ts        LiveFrames: the same rule on a running screen share. push(t, <video>) every
                  LIVE_STEP_MS (250), openLine/closeLine from the recorder's voice detection,
                  store(key, jpeg) per keep, frames() → numbered 1..N + blob key
-  grids.ts       Contact sheets: 2000 px default, 3 cols (5 portrait), labels, magenta change boxes
+  grids.ts       Browser contact sheets (decode bitmaps → sheet.ts → JPEG)
   audio.ts       decodeMono via mediabunny AudioSampleSink, 30 s resample chunks, AAC priming trim,
                  decodeAudioData fallback; encodeWav (16-bit PCM)
   unheard.ts     dropUnheard: PURE gate over any engine's lines vs the audio they claim (nothing
@@ -81,9 +110,28 @@ src/
   container.ts   videoFile name + contentType from the arriving MIME; contentTypeFor(path)
   format.ts      pad2/recDirName/mmss/mmssFile/dateTime/hhmm (filename-grade, frozen)
   slug.ts        slugify
+  node/          The node entry (`@dested/video-to-prompt/node`), Node 20+ or Bun:
+    index.ts     exports
+    ffmpeg.ts    probeFile (ffprobe, zod), decodeAudioFile (f32le 16 kHz), encodeFlac,
+                 readSignatures (pass 1: fps=…:round=up, both grids via fd 3), readCandidates
+                 (pass 2: same chain + select by candidate n, full-size RGBA)
+    frames.ts    replaySelector (slots → candidate numbers, outline hint), extractFromSignatures
+    canvas.ts    @napi-rs/canvas boundary (dynamic import, MissingDependencyError): NodeKeeper,
+                 makeGridsNode, canvasReady
+    platform.ts  nodePlatform (MediaPlatform<NodeClip>): starts pass 1 at probe, hash for the
+                 cache, start time from the file name (timeInName) else mtime − duration
+    distill.ts   distillFiles (out folder, Deepgram + FLAC + cache, video link/copy/none,
+                 vtpReportOptions), rebuildFolder + parseSpeakerNames (`vtp name`/`vtp report`)
+    env.ts       DEEPGRAM_API_KEY: env, then the package's .env (PACKAGE_ROOT); fingerprint
+    cache.ts     transcript cache by sha256(file hash + request)
+    errors.ts    VtpError(hint) / UsageError (exit 2) / MissingDependencyError, MissingKeyError (3)
+  cli/vtp.ts     The `vtp` bin: main (distill), name, report, doctor, token; --help each, --json,
+                 stderr progress, exit codes 0/1/2/3/130
 test/
   tsconfig.json  Typechecks tests + harness + src (allowImportingTsExtensions, bun types)
-  unit/          bun tests: helpers.ts (synthetic signatures, replay), signature/select/report/unheard
+  unit/          bun tests: helpers.ts (synthetic signatures, replay), signature/select/report/unheard,
+                 deepgram (fake fetch), voices (names, sections), outline
+  node/          node.test.ts: vtp helpers, `vtp name`, CLI exit codes, ffmpeg end to end
   browser/       Playwright harness: fixtures.ts (builds the Ledgerly fixture + truth/narration),
                  harness-core.ts/run.ts (distill in headless Chromium; --crop), eval.ts,
                  sigdump.ts (--cols/--rows for the scroll grid), tune.ts, live.ts + live-page.ts
@@ -97,9 +145,17 @@ dist/            build output (gitignored)
 
 ## Key types & flow
 
-`distill(clips, opts)` per clip: probe (`poster: false`) → decodeMono → `transcriber.run()` →
-`polish()` → extractFrames (narration windows passed in) → makeGrids → per-take files; then
-report.md + MANIFEST.txt over the whole set. Returns `DistillOutput`. No network of its own.
+`distillWith(clips, platform, opts)` per clip: probe → decodeAudio → `transcriber.run()` (with
+`clip.hash`) → dropUnheard → `polish()` → extractFrames (narration windows passed in) → makeGrids
+→ per-take files (speakers from the lines); then report.md + MANIFEST.txt over the whole set.
+Returns `DistillOutput`. `distill` = the browser platform; `distillFiles` = the node platform plus
+writing the folder, re-rendering report.md with `vtpReportOptions`, and placing the video. The
+library makes network calls only through a transcriber (Deepgram's is built in).
+
+Node frames: probe starts pass 1 (signatures) in the background; transcription runs meanwhile;
+extractFrames awaits pass 1, replays the Selector with the transcript's windows and the
+`chronicOutlines` hint, then pass 2 decodes only the kept candidate numbers and NodeKeeper cuts
+them. A 37-min 1080p call: ~95 s wall, ~1.8 GB peak RSS.
 
 Inside extractFrames: `openFrameSource` yields frames at `candidateTimes`; each is drawn small,
 read to a `Signature`, pushed into `Selector`, which answers `hold`/`keep`/`drop`/`refetch`
@@ -128,6 +184,14 @@ frames and encodes only keepers.
   package imports under SSR and bare Node.
 - **Relative imports carry `.js`**: needed for bare-Node ESM consumers.
 - **Report snapshot tests pin `process.env.TZ = 'UTC'`**: dateTime/hhmm are local-time.
+- **`.` must never import node: modules or @napi-rs/canvas.** Node-only code lives in `src/node/`
+  and `src/cli/`; `mintDeepgramToken` is defined in deepgram.ts (plain fetch) but exported only
+  from `./node`. Public `.d.ts` must not reference @napi-rs/canvas types (it's an optional peer).
+- **Both passes of the node extractor must run the identical filter chain** (`candidateChain`):
+  frame n of pass 2 is frame n of pass 1 only because of that.
+- **The CLI only replaces folders it wrote** (report.md + MANIFEST.txt present); it removes only
+  rec-NN/, report.md and MANIFEST.txt there.
+- **Never print the Deepgram key.** env.ts returns it; everything user-facing shows `fingerprint`.
 - **Nothing touches the DOM at module scope.** Handback's server imports the package for
   `readRecordingJson`/`buildReport`; keep the index importable under Bun/Node.
 - **recording.json round-trips.** `buildRecordingJson` → `readRecordingJson` → `buildReport` must
@@ -151,5 +215,12 @@ frames and encodes only keepers.
   `W:\code\handback\plans\2026-10-15-video-to-prompt-v2-and-brief.md`.
 - **Waiting on Sal**: `npm login` + publish; bx (`narration: 'log'`, drop `wording.ts`) and
   coterie (npm package instead of vendored dist).
+- **Done (2026-11-20)**: 1.4.0: Deepgram transcription built in (CLI and browser via short-lived
+  tokens), the `vtp` CLI + node entry (ffmpeg, @napi-rs/canvas), voices with names, sections for
+  long recordings, the call speaker-border mask. Acceptance on Sal's 37-min call in
+  `W:\junk\video-to-prompt\2026-11-20-devlog\`.
 - **Open**: recorder chrome (Handback's side panel, floating bar) still causes noise frames on
   real clips; an `ignore`-regions option waits for Handback to pass its own geometry.
+- **Open**: Deepgram's diarizer merges voices that share a room mic (Sal's call: 2 voices for ~4
+  people). The first seconds of a call (before a webcam is learned as video) still make a few
+  face frames. The Selector replay is ~3 ms a candidate (a third of a long run's wall time).

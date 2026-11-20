@@ -1,5 +1,19 @@
 # Updates
 
+## 2026-11-20 — 1.4.0: built-in Deepgram transcription, the `vtp` CLI, the node entry
+
+Asked (Sal, via the W:\code session, board #799): "video-to-prompt doesnt do any transcription??? …
+a one stop CLI tool … make that repo 10x … update the web portion". Deepgram nova-3 built in
+(diarize v2, smart_format, utterances, keyterms, mip opt-out), one request per file, words → lines
+mapped once (deepgram.ts) for CLI and browser; the browser authenticates with short-lived tokens
+(`fetchToken`; `mintDeepgramToken` on `./node`). `vtp` (main/name/report/doctor/token, --json,
+exit codes) over `distillFiles` on a node platform (ffmpeg two-pass, @napi-rs/canvas, shared
+sheet/keeper code via `distillWith`); transcript cache by content hash; voices with names
+(`speakers`, `transcriberRequestId`, additive); sections for long recordings; call speaker-border
+mask (`chronicOutlines` → `Selector.push` hint). Installed as `~/.local/bin/vtp`. 110 tests; fixture
+eval unchanged (9/9, 11 frames, 0 noise, same as HEAD).
+Touched: src/deepgram.ts, src/speakers.ts, src/outline.ts, src/sheet.ts, src/node/*, src/cli/vtp.ts, src/distill.ts, src/report.ts, src/read.ts, src/types.ts, src/select.ts, src/keeper.ts, src/grids.ts, src/index.ts, test/unit/*, test/node/*, test/tsconfig.json, package.json, README.md, cliffnotes.md, decisions.md
+
 ## 2026-10-22 — 1.3.1: clicks and navigations are `info` events
 
 Asked (Handback's live recorders stop forcing frames on clicks): PageEvent gains level `info`, what
