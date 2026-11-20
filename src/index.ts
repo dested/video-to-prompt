@@ -1,23 +1,62 @@
 /**
- * video-to-prompt — distill a narrated screen recording into an agent-ready
- * prompt package. Browser-only: the pipeline decodes through WebCodecs (via
- * mediabunny, loaded on first use) with `<video>` seeking as the fallback,
- * canvas, and OfflineAudioContext. `distill()` is the front door; everything
- * else is the pieces it is made of, exported for callers that need one stage
- * alone (and for live recorders that want the same signature and selection
- * rules).
+ * video-to-prompt — distill a recording (a narrated screen recording, a call,
+ * a voice memo) into an agent-ready prompt package. This entry is the
+ * browser's: the pipeline decodes through WebCodecs (via mediabunny, loaded on
+ * first use) with `<video>` seeking as the fallback, canvas, and
+ * OfflineAudioContext; it imports cleanly under SSR and bare Node for the pure
+ * parts (report writers, recording.json reader, Deepgram mapping).
+ * `distill()` is the front door; `deepgramTranscriber()` the built-in speech
+ * engine (give it `fetchToken` in a browser). Servers and the `vtp` CLI use
+ * `@dested/video-to-prompt/node`.
  */
 
 export * from './types.js'
 export {
+  browserPlatform,
   distill,
+  distillWith,
+  type ClipFacts,
   type DistillOptions,
   type DistillOutput,
   type Heard,
+  type MediaPlatform,
+  type PlatformFrames,
   type Polisher,
   type TranscribeFn,
   type Transcriber,
 } from './distill.js'
+export {
+  cleanKeyterms,
+  DEEPGRAM_GRANT_URL,
+  DEEPGRAM_LISTEN_URL,
+  DEEPGRAM_MODEL,
+  deepgramError,
+  deepgramParams,
+  deepgramResponseSchema,
+  deepgramTranscriber,
+  linesFromWords,
+  matchKeytermCase,
+  parseDeepgram,
+  transcriptFromDeepgram,
+  type DeepgramHeard,
+  type DeepgramOptions,
+  type DeepgramResponse,
+  type DeepgramTranscriberOptions,
+  type DeepgramTranscript,
+  type DeepgramWord,
+  type EncodedAudio,
+  type FetchLike,
+} from './deepgram.js'
+export { nameSpeakers, rankByTalk, speakerStats, speakerTag } from './speakers.js'
+export { chronicOutlines } from './outline.js'
+export {
+  drawSheet,
+  sheetBatches,
+  sheetLayout,
+  type SheetContext,
+  type SheetLayout,
+  type SheetTile,
+} from './sheet.js'
 export { probeClip, type ClipProbe, type ProbeOptions } from './probe.js'
 export {
   candidateTimes,
@@ -27,7 +66,7 @@ export {
   type ExtractOptions,
   type ExtractedFrames,
 } from './frames.js'
-export { detailCrop, type Decorate } from './keeper.js'
+export { detailCrop, holdSize, keeperRegion, type Decorate } from './keeper.js'
 export { LIVE_STEP_MS, LiveFrames, type LiveFrame, type LiveFramesOptions } from './live.js'
 export {
   openFrameSource,

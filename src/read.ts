@@ -6,6 +6,7 @@ import type {
   Recording,
   RecordingFrame,
   Session,
+  Speaker,
   TranscriptSegment,
 } from './types.js'
 import { FORMAT_1 } from './types.js'
@@ -161,6 +162,15 @@ function readLine(v: unknown): TranscriptSegment | undefined {
   return seg
 }
 
+function readSpeaker(v: unknown): Speaker | undefined {
+  if (!isObj(v)) return undefined
+  const id = num(v.id)
+  if (id === undefined || !Number.isInteger(id) || id < 1) return undefined
+  const name = str(v.name)?.trim()
+  const talkMs = num(v.talkMs)
+  return { id, ...(name ? { name } : {}), ...(talkMs !== undefined ? { talkMs } : {}) }
+}
+
 function readEvent(v: unknown, startedAt: number): PageEvent | undefined {
   if (!isObj(v)) return undefined
   const level = str(v.level)
@@ -208,6 +218,10 @@ export function readRecordingJson(input: unknown): ReadTake | null {
   const stepMs = num(sampling?.stepMs)
   const droppedEvents = num(rec.droppedEvents)
   const transcriberLabel = str(rec.transcriberLabel)
+  const transcriberRequestId = str(rec.transcriberRequestId)
+  const speakers = arr(rec.speakers)
+    .map(readSpeaker)
+    .filter((s): s is Speaker => s !== undefined)
   const eventScope = str(rec.eventScope)
   const crop = readBox(rec.crop)
 
@@ -231,6 +245,8 @@ export function readRecordingJson(input: unknown): ReadTake | null {
       // Words only: a silent take's engine is noise, and the default engine names itself.
       ...(transcript.length && transcriber && transcriber !== WEB_SPEECH ? { transcriber } : {}),
       ...(transcriberLabel ? { transcriberLabel } : {}),
+      ...(transcript.length && transcriberRequestId ? { transcriberRequestId } : {}),
+      ...(speakers.length ? { speakers } : {}),
       ...(engine !== undefined && stepMs !== undefined ? { sampling: { engine, stepMs } } : {}),
       ...(crop ? { crop } : {}),
       ...(bool(rec.polished) ? { polished: true } : {}),

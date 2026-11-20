@@ -393,10 +393,25 @@ export class Selector {
     return this.kept.map((k) => k.pick).sort((a, b) => a.t - b.t)
   }
 
-  push(t: number, sig: Signature, vsig?: Signature): SelectAction[] {
+  /**
+   * One candidate. `hint.ignore` (1.4+, optional) marks cells to leave out of
+   * every comparison at this step on top of what the Selector finds itself:
+   * knowledge only a caller holding the whole take can have (a call app's
+   * speaker outline, found by `chronicOutlines`). Absent, nothing changes.
+   */
+  push(
+    t: number,
+    sig: Signature,
+    vsig?: Signature,
+    hint?: { ignore?: Uint8Array | null }
+  ): SelectAction[] {
     const out: SelectAction[] = []
     this.warm(t, sig, vsig)
     this.prevT = t
+    const extra = hint?.ignore
+    if (extra && this.busy && extra.length === this.busy.length) {
+      for (let i = 0; i < extra.length; i++) if (extra[i]) this.busy[i] = 1
+    }
 
     if (!this.kept.length) {
       // The opening settles like any change: a recording usually starts on the
@@ -601,7 +616,11 @@ export class Selector {
     const video = this.watchVideo(
       t,
       sig,
-      swept ? 'swept' : step.fraction > HEAT_MAX_FRACTION ? null : votes(step, this.scratch, sig.cols),
+      swept
+        ? 'swept'
+        : step.fraction > HEAT_MAX_FRACTION
+          ? null
+          : votes(step, this.scratch, sig.cols),
       swept && step.fraction > VIDEO_REPLACE ? now : null
     )
     this.stepBefore = now
@@ -626,13 +645,18 @@ export class Selector {
     if (video) {
       const bc = Math.ceil(sig.cols / VIDEO_BLOCK)
       for (let i = 0; i < cells; i++) {
-        const b = Math.floor(i / sig.cols / VIDEO_BLOCK) * bc + Math.floor((i % sig.cols) / VIDEO_BLOCK)
+        const b =
+          Math.floor(i / sig.cols / VIDEO_BLOCK) * bc + Math.floor((i % sig.cols) / VIDEO_BLOCK)
         if (video[b]) busy[i] = 1
       }
     }
     const on = this.onScreen
     const known = this.videoKnown
-    if (on && known && changedCells(on.sig, sig, MAJOR_TOTAL, this.ignoring(on, sig)) < MAJOR_TOTAL) {
+    if (
+      on &&
+      known &&
+      changedCells(on.sig, sig, MAJOR_TOTAL, this.ignoring(on, sig)) < MAJOR_TOTAL
+    ) {
       const v = (on.video ??= new Uint8Array(known.length))
       for (let b = 0; b < known.length; b++) if (known[b]) v[b] = 1
     }
@@ -660,7 +684,8 @@ export class Selector {
     if (!any) return busy
     const all = dilateBlocks(v, bc, VIDEO_REACH)
     const reach = dilateBlocks(live, bc, VIDEO_REACH)
-    const blockOf = (i: number) => Math.floor(i / cols / VIDEO_BLOCK) * bc + Math.floor((i % cols) / VIDEO_BLOCK)
+    const blockOf = (i: number) =>
+      Math.floor(i / cols / VIDEO_BLOCK) * bc + Math.floor((i % cols) / VIDEO_BLOCK)
     let still = 0
     if (sig.cols === cols && sig.rows === rows) {
       for (let i = 0; i < cols * rows && still < MAJOR_TOTAL; i++) {
@@ -672,7 +697,8 @@ export class Selector {
     const left = still < MAJOR_TOTAL ? all : reach
     if (this.ignoreBuf.length !== busy.length) this.ignoreBuf = new Uint8Array(busy.length)
     const out = this.ignoreBuf
-    for (let i = 0; i < busy.length; i++) out[i] = busy[i] || (i < cols * rows && left[blockOf(i)]) ? 1 : 0
+    for (let i = 0; i < busy.length; i++)
+      out[i] = busy[i] || (i < cols * rows && left[blockOf(i)]) ? 1 : 0
     return out
   }
 
@@ -738,7 +764,7 @@ export class Selector {
           if (!changed[y * sig.cols + x]) continue
           const b = Math.floor(y / VIDEO_BLOCK) * bc + Math.floor(x / VIDEO_BLOCK)
           n[b] = (n[b] ?? 0) + 1
-          columns[b] = (columns[b] ?? 0) | (1 << x % VIDEO_BLOCK)
+          columns[b] = (columns[b] ?? 0) | (1 << (x % VIDEO_BLOCK))
         }
       }
     }
@@ -886,7 +912,8 @@ export class Selector {
     const recent = this.recent()
     // As it is, on any keyframe however long ago: a screen come back to.
     for (const k of recent) {
-      if (changedCells(k.sig, cand.sig, MAJOR_TOTAL, this.ignoring(k, cand.sig)) >= MAJOR_TOTAL) continue
+      if (changedCells(k.sig, cand.sig, MAJOR_TOTAL, this.ignoring(k, cand.sig)) >= MAJOR_TOTAL)
+        continue
       if (!isMajor(this.against(k, cand.sig))) {
         this.onScreen = k
         return {

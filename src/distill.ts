@@ -4,9 +4,10 @@ import { CancelledError, isCancelled } from './cancel.js'
 import { containerFor, contentTypeFor } from './container.js'
 import type { FrameEngine } from './decode.js'
 import { mmss, pad2, recDirName } from './format.js'
-import { extractFrames } from './frames.js'
-import { makeGrids, type GridFrame } from './grids.js'
+import { extractFrames, type ExtractedFrames, type ExtractOptions } from './frames.js'
+import { makeGrids, type GridFrame, type GridOptions } from './grids.js'
 import { probeClip } from './probe.js'
+import { speakerStats } from './speakers.js'
 import {
   buildManifestTxt,
   buildRecordingJson,
@@ -19,10 +20,12 @@ import { slugify } from './slug.js'
 import type {
   ClipInput,
   DistillStage,
+  FrameBox,
   OutputFile,
   Recording,
   RecordingFrame,
   Session,
+  Speaker,
   StageProgress,
   TranscriberId,
   TranscriptSegment,
@@ -57,7 +60,16 @@ function tileLabel(frame: RecordingFrame, axisStart: number): string {
  * actually wrote them, for a transcriber that routes between several (a hosted
  * endpoint that prefers one provider and falls back to another).
  */
-export type Heard = TranscriptSegment[] | { segments: TranscriptSegment[]; label?: string }
+export type Heard =
+  | TranscriptSegment[]
+  | {
+      segments: TranscriptSegment[]
+      label?: string
+      /** Voices by rank, when the engine told them apart (1.4+). Recomputed from the lines when absent. */
+      speakers?: Speaker[]
+      /** The provider's id for the request (1.4+), kept in recording.json. */
+      requestId?: string
+    }
 
 /** Speech-to-text over the decoded narration. Return null to ship without words — never throw for "no transcript". */
 export type TranscribeFn = (
@@ -68,6 +80,8 @@ export type TranscribeFn = (
     /** 0..1 through this clip's transcription. */
     onProgress: (fraction: number) => void
     signal?: AbortSignal
+    /** Which clip this is (1.4+). `hash` is a content hash when the platform computed one: a cache key. */
+    clip?: { name: string; index: number; hash?: string }
   }
 ) => Promise<Heard | null>
 
@@ -114,6 +128,46 @@ export interface DistillOptions {
   keyframes?: boolean
 }
 
+/** How the clip a platform reads is filed: name, MIME, recording time, crop. */
+export interface ClipFacts {
+  name: string
+  /** MIME, as a File's `type` would say it. */
+  type: string
+  /** ms since epoch the clip was recorded (its mtime); 0 when unknown. */
+  lastModified: number
+  /** `lastModified` marks when the recording ended (a file's mtime), not when it began. */
+  stampedAtEnd?: boolean
+  crop?: FrameBox
+}
+
+/** What a platform's frame extractor hands back: the browser's `ExtractedFrames`, with any engine name. */
+export type PlatformFrames = Omit<ExtractedFrames, 'engine'> & { engine: string }
+
+/**
+ * Everything in a distill that touches media. The browser's (WebCodecs,
+ * `<video>`, canvas) is the default; `@dested/video-to-prompt/node` brings one
+ * built on ffmpeg. The pipeline around it (order, rollback, the file set, the
+ * report) is the same code for both.
+ */
+export interface MediaPlatform<C> {
+  describe(clip: C): ClipFacts
+  probe(clip: C, signal?: AbortSignal): Promise<{ durationMs: number; hasVideo: boolean }>
+  /** 16 kHz mono, or null when there is no audible audio. */
+  decodeAudio(clip: C, signal?: AbortSignal): Promise<Float32Array | null>
+  extractFrames(clip: C, durationMs: number, opts: ExtractOptions): Promise<PlatformFrames>
+  makeGrids(frames: GridFrame[], opts: GridOptions): Promise<Blob[]>
+  /** The take's own video, when it travels in the file set. */
+  video?(clip: C): Blob | undefined
+  /** A content hash, handed to the transcriber as a cache key. */
+  hash?(clip: C, signal?: AbortSignal): Promise<string | undefined>
+  /**
+   * Whether audio must be released before frames are read. The browser says
+   * yes (a phone tab dies holding both); a platform with memory to spare may
+   * start reading frames while the words are still coming.
+   */
+  audioFirst?: boolean
+}
+
 export interface DistillOutput {
   session: Session
   takes: Recording[]
@@ -127,9 +181,42 @@ export interface DistillOutput {
   durationMs: number
   transcribed: boolean
   polished: boolean
+  /** For each take, the position in `clips` it came from (takes are ordered by recording time). 1.4+. */
+  order: number[]
+}
+
+/** The browser's media: WebCodecs or `<video>` seeking, canvas, OfflineAudioContext. */
+export function browserPlatform(
+  opts: Pick<DistillOptions, 'frameEngine' | 'includeVideo'> = {}
+): MediaPlatform<ClipInput> {
+  return {
+    describe: (clip) => ({
+      name: clip.file.name,
+      type: clip.file.type,
+      lastModified: clip.file.lastModified,
+      ...(clip.crop ? { crop: clip.crop } : {}),
+    }),
+    // A picker UI already paid for the probe on iOS; the poster is for a picker screen, and nothing here shows one.
+    probe: async (clip, signal) => clip.probe ?? probeClip(clip.file, { poster: false, signal }),
+    decodeAudio: (clip, signal) => decodeMono(clip.file, { signal }),
+    extractFrames: (clip, durationMs, extract) =>
+      extractFrames(clip.file, durationMs, { ...extract, engine: opts.frameEngine }),
+    makeGrids: (frames, grid) => makeGrids(frames, grid),
+    video: (clip) => ((opts.includeVideo ?? true) ? clip.file : undefined),
+    audioFirst: true,
+  }
 }
 
 export async function distill(clips: ClipInput[], opts: DistillOptions): Promise<DistillOutput> {
+  return distillWith(clips, browserPlatform(opts), opts)
+}
+
+/** `distill` over any platform's clips: the browser's files, or paths an ffmpeg platform reads. */
+export async function distillWith<C>(
+  clips: C[],
+  platform: MediaPlatform<C>,
+  opts: DistillOptions
+): Promise<DistillOutput> {
   if (!clips.length) throw new Error('pick a clip first')
   const count = clips.length
   const now = Date.now()
@@ -152,13 +239,16 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
   // Phones name clips unhelpfully but stamp them honestly, so recording order is
   // the file's own mtime. Clips that carry none keep the order they were picked in.
   const ordered = clips
-    .map((clip, position) => ({
-      file: clip.file,
-      probe: clip.probe,
-      crop: clip.crop,
-      position,
-      at: Number.isFinite(clip.file.lastModified) ? clip.file.lastModified : 0,
-    }))
+    .map((clip, position) => {
+      const facts = platform.describe(clip)
+      return {
+        clip,
+        facts,
+        crop: facts.crop,
+        position,
+        at: Number.isFinite(facts.lastModified) ? facts.lastModified : 0,
+      }
+    })
     .sort((a, b) => a.at - b.at || a.position - b.position)
 
   const session: Session = {
@@ -180,42 +270,52 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
 
   for (const [i, entry] of ordered.entries()) {
     stop()
-    const file = entry.file
+    const facts = entry.facts
     const index = i + 1
     const dir = recDirName(index)
-    const label = count > 1 ? `clip ${index} of ${count}` : file.name
+    const label = count > 1 ? `clip ${index} of ${count}` : facts.name
 
     // Reading a clip is the most expensive thing that happens before any real
     // work does — a minute per clip on an iPhone, because readying a blob-URL
     // video there is slow. A picker UI already paid it, so when it hands its
     // probe over the pipeline takes it rather than decoding the file twice.
     report('probe', i, -1, label)
-    // The poster is for a picker screen; nothing here shows one.
-    const probe = entry.probe ?? (await probeClip(file, { poster: false, signal: opts.signal }))
+    const probe = await platform.probe(entry.clip, opts.signal)
+    const wantFrames = probe.hasVideo && (opts.keyframes ?? true)
 
-    // Audio first, frames second, and the order is load-bearing. Decoding the
+    // Audio first, frames second, and in the browser the order is load-bearing
+    // (a platform with memory to spare says `audioFirst: false` and may start
+    // reading frames while the words are still coming). Decoding the
     // audio pulls the whole file in as an ArrayBuffer and then holds a Float32
     // channel of it — a spike measured in hundreds of MB on a long clip. Six
     // hundred JPEG blobs are a comparable pile. Overlapping the two is what kills
     // the tab, so the spike is taken and released before a single frame exists.
     let transcript: TranscriptSegment[] = []
     let heardLabel: string | undefined
+    let heardSpeakers: Speaker[] | undefined
+    let requestId: string | undefined
     if (opts.transcriber) {
       report('audio', i, -1, label)
-      let audio = await decodeMono(file, { signal: opts.signal })
+      let audio = await platform.decodeAudio(entry.clip, opts.signal)
       if (audio) {
         report('transcribe', i, 0, label)
+        const hash = await platform.hash?.(entry.clip, opts.signal)
         const heard = await opts.transcriber.run(audio, {
           sampleRate: SAMPLE_RATE,
           signal: opts.signal,
           onProgress: (fraction) => report('transcribe', i, fraction, label),
+          clip: { name: facts.name, index, ...(hash ? { hash } : {}) },
         })
         if (heard) {
           transcribed = true
           // Whatever the engine, a line is checked against the audio it claims:
           // Whisper answers silence with "Thank you.", and nobody said that.
           transcript = dropUnheard(Array.isArray(heard) ? heard : heard.segments, audio)
-          if (!Array.isArray(heard)) heardLabel = heard.label
+          if (!Array.isArray(heard)) {
+            heardLabel = heard.label
+            heardSpeakers = heard.speakers
+            requestId = heard.requestId
+          }
         }
         // Megabytes per minute of clip; the frames below need the room.
         audio = null
@@ -252,13 +352,12 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
     try {
       let frames: RecordingFrame[] = []
       let frameBlobs = new Map<number, Blob>()
-      if (probe.hasVideo && (opts.keyframes ?? true)) {
+      if (wantFrames) {
         const total = mmss(probe.durationMs)
         report('frames', i, 0, `0:00 of ${total}`)
-        const extracted = await extractFrames(file, probe.durationMs, {
+        const extracted = await platform.extractFrames(entry.clip, probe.durationMs, {
           signal: opts.signal,
           narration: transcript,
-          engine: opts.frameEngine,
           crop: entry.crop,
           onProgress: (fraction) =>
             report('frames', i, fraction, `${mmss(fraction * probe.durationMs)} of ${total}`),
@@ -295,7 +394,7 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
         report('sheets', i, 0, label)
         // Nine at a time in frame order — exactly how report.ts maps a frame to its sheet.
         for (const [n, sheet] of (
-          await makeGrids(gridFrames, { width: opts.sheetWidth })
+          await platform.makeGrids(gridFrames, { width: opts.sheetWidth })
         ).entries()) {
           const path = sheetFile(n + 1, `${dir}/`)
           files.push({ path, blob: sheet, contentType: contentTypeFor(path) })
@@ -313,15 +412,17 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
     }
     stop()
 
-    const container = containerFor(file.type, probe.hasVideo)
-    const startedAt = entry.at || now
+    const container = containerFor(facts.type, probe.hasVideo)
+    const startedAt = entry.at ? (facts.stampedAtEnd ? entry.at - probe.durationMs : entry.at) : now
+    // Voices as the lines that survived carry them, with whatever the engine knew about each.
+    const speakers = speakerStats(transcript, heardSpeakers)
     const take: Recording = {
       id: crypto.randomUUID(),
       sessionId: session.id,
       index,
       createdAt: startedAt,
       state: 'done',
-      mime: file.type,
+      mime: facts.type,
       chunks: 0,
       meta: {
         startedAt,
@@ -335,6 +436,8 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
         ...(transcript.length && (heardLabel ?? opts.transcriber?.label)
           ? { transcriberLabel: heardLabel ?? opts.transcriber?.label }
           : {}),
+        ...(transcript.length && requestId ? { transcriberRequestId: requestId } : {}),
+        ...(speakers.length ? { speakers } : {}),
         ...(takePolished ? { polished: true } : {}),
         events: [],
         videoFile: container.videoFile,
@@ -345,10 +448,11 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
     // reader of the format counts on them existing.
     files.push(text(`${dir}/transcript.txt`, buildTranscriptTxt(take.meta)))
     files.push(text(`${dir}/recording.json`, buildRecordingJson(session, take, opts.report?.url)))
-    if (opts.includeVideo ?? true) {
+    const video = platform.video?.(entry.clip)
+    if (video) {
       files.push({
         path: `${dir}/${container.videoFile}`,
-        blob: file,
+        blob: video,
         contentType: container.contentType,
       })
     }
@@ -375,5 +479,6 @@ export async function distill(clips: ClipInput[], opts: DistillOptions): Promise
     durationMs: takes.reduce((n, t) => n + t.meta.durationMs, 0),
     transcribed,
     polished,
+    order: ordered.map((entry) => entry.position),
   }
 }

@@ -93,6 +93,20 @@ export interface TranscriptSegment {
   speaker?: number
 }
 
+/**
+ * A voice the transcriber told apart (1.4+). Lines carry its `id` in
+ * `speaker`. Ranks are per take: a diarizer numbers the voices of one file,
+ * so S1 of one take need not be S1 of the next.
+ */
+export interface Speaker {
+  /** The rank lines carry in `speaker`: 1 spoke the most. */
+  id: number
+  /** Who it is, once someone said (`vtp name`). Absent: known only by number. */
+  name?: string
+  /** How long they spoke, ms: the sum of their lines' lengths. */
+  talkMs?: number
+}
+
 /** The pointer as it applies to one keyframe. Only a live screen recorder can set it. */
 export interface FramePointer {
   nx?: number
@@ -162,6 +176,10 @@ export interface RecordingMeta {
   transcriber?: TranscriberId
   /** Format 2: the transcriber's own description of itself, printed where the report says who wrote the words. */
   transcriberLabel?: string
+  /** 1.4+: the transcription request's id at the provider (Deepgram's `request_id`), for support and billing. */
+  transcriberRequestId?: string
+  /** 1.4+: the voices told apart, by rank, with their names once given. Absent when diarization didn't run. */
+  speakers?: Speaker[]
   /**
    * Format 2: how frames were sampled — which engine, and how far apart
    * candidates were. Set only when this library's extractor chose the frames,

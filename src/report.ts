@@ -1,4 +1,5 @@
 import { dateTime, hhmm, mmss, recDirName } from './format.js'
+import { speakerTag } from './speakers.js'
 import type { PartSpan } from './timeline.js'
 import { framePos, linePos, partSpans, totalMs } from './timeline.js'
 import type {
@@ -8,6 +9,7 @@ import type {
   RecordingFrame,
   RecordingMeta,
   Session,
+  Speaker,
   TranscriptSegment,
 } from './types.js'
 import { FORMAT, FORMAT_1, GRID_PER_SHEET } from './types.js'
@@ -64,6 +66,11 @@ export interface ReportOptions {
    * a model's reading.
    */
   captions?: Record<string, string>
+  /**
+   * Said after the voices line when some voice has no name yet: how this
+   * reader can name them (the CLI: "`vtp name <folder> 1=Name`").
+   */
+  speakerHint?: string
 }
 
 /** A stretch of the walkthrough's axis, in ms from its start, that no longer counts. */
@@ -99,6 +106,7 @@ interface ResolvedOptions {
   words: Wording
   cuts: ReportCut[]
   captions: Record<string, string>
+  speakerHint?: string
 }
 
 function resolve(opts: ReportOptions): ResolvedOptions {
@@ -140,6 +148,7 @@ function resolve(opts: ReportOptions): ResolvedOptions {
     words,
     cuts: (opts.cuts ?? []).filter((c) => c.toMs > c.fromMs),
     captions: opts.captions ?? {},
+    speakerHint: opts.speakerHint,
   }
 }
 
@@ -157,6 +166,19 @@ const WORD_MS = 380
 const MIN_LINE_MS = 1200
 /** A silence this long closes a section; whatever is said next opens the one after. */
 const CHAPTER_GAP_MS = 15000
+/** A section this long closes at the next turn, pause or new screen… */
+const SECTION_SOFT_MS = 4 * 60000
+/** …and this long, at the next line whatever it is. Long calls get a heading every few minutes. */
+const SECTION_HARD_MS = 7 * 60000
+/** A pause this long before a line is a fair place for a section to open. */
+const SECTION_PAUSE_MS = 2000
+/** Sections listed under "Sections" up top once there are this many. */
+const CONTENTS_MIN = 3
+/** A long section doesn't close this close to the last line: the tail stays with what came before. */
+const SECTION_TAIL_MS = 60000
+/** A heading quotes the first line of at least this many words among its first few, not "Okay." */
+const HEADING_WORDS = 6
+const HEADING_LOOKAHEAD = 5
 /** Frames in the "start here" list. */
 const START_MIN = 3
 const START_MAX = 6
@@ -182,11 +204,14 @@ function speakerSet(segs: TranscriptSegment[]): Set<number> {
 }
 
 /**
- * A line's text as it renders — prefixed `S1: ` etc only when there are ≥2
- * voices to tell apart. Render-time only; `seg.text` itself is never touched.
+ * A line's text as it renders — prefixed `S1: ` (or the voice's name, once
+ * given) only when there are ≥2 voices to tell apart. Render-time only;
+ * `seg.text` itself is never touched.
  */
-function labeledText(seg: TranscriptSegment, label: boolean): string {
-  return label && seg.speaker !== undefined ? `S${seg.speaker}: ${seg.text}` : seg.text
+function labeledText(seg: TranscriptSegment, label: boolean, speakers?: Speaker[]): string {
+  return label && seg.speaker !== undefined
+    ? `${speakerTag(seg.speaker, speakers)}: ${seg.text}`
+    : seg.text
 }
 
 /** A line plus the window of screen time it plausibly refers to. Take-local; the end never passes the take. */
@@ -727,8 +752,7 @@ function introParagraph(
     )
     const trust = opts.words.trust(takes, opts)
     if (trust) sentences.push(trust)
-    if (labelSpeakers)
-      sentences.push('More than one voice was heard: S1 is the one who spoke most.')
+    if (labelSpeakers) sentences.push(voicesSentence(takes, opts))
   } else if (takes.length) {
     sentences.push(`No ${opts.words.lines} came with it; the frames are all there is.`)
   }
@@ -736,6 +760,36 @@ function introParagraph(
     sentences.push(`It was recorded in ${spans.length} sittings, laid end to end on one clock.`)
   }
   return [sentences.join(' '), '']
+}
+
+/**
+ * Who spoke, how much. Takes that carry their voices (1.4+) are listed with
+ * names and shares; older takes keep the one-line note.
+ */
+function voicesSentence(takes: Recording[], opts: ResolvedOptions): string {
+  const told = takes.filter((r) => (r.meta.speakers ?? []).some((s) => s.talkMs))
+  if (!told.length) return 'More than one voice was heard: S1 is the one who spoke most.'
+  const listOf = (speakers: Speaker[]) => {
+    const total = speakers.reduce((n, s) => n + (s.talkMs ?? 0), 0) || 1
+    return speakers
+      .map((s) => {
+        const share = `${Math.round(((s.talkMs ?? 0) * 100) / total)}%`
+        return s.name?.trim() ? `${s.name.trim()} (S${s.id}, ${share})` : `S${s.id} (${share})`
+      })
+      .join(', ')
+  }
+  const lists =
+    told.length === 1
+      ? `Voices, by how much each spoke: ${listOf(told[0]?.meta.speakers ?? [])}.`
+      : `Voices, by how much each spoke, numbered per part: ${told
+          .map((r) => `part ${r.index}: ${listOf(r.meta.speakers ?? [])}`)
+          .join('; ')}.`
+  const unnamed = told.some((r) => (r.meta.speakers ?? []).some((s) => !s.name?.trim()))
+  const named = told.some((r) => (r.meta.speakers ?? []).some((s) => s.name?.trim()))
+  const how = named
+    ? 'Names were given after the recording by someone who knew the voices; a numbered voice is still unnamed.'
+    : 'Voices are numbered, not named: S1 spoke the most. Tell who is who from what they say (people name each other).'
+  return [lists, how, unnamed && opts.speakerHint ? opts.speakerHint : ''].filter(Boolean).join(' ')
 }
 
 function orientation(takes: Recording[], shots: Shot[], opts: ResolvedOptions): string[] {
@@ -836,17 +890,95 @@ function pointerLine(frame: RecordingFrame): string | null {
   return `  pointer \`${p.selector}\`${text}${drawn}`
 }
 
-/** Where one `###` section ends and the next opens: a silence runs long. */
-function chapterBreaks(lines: Line[]): number[] {
+/**
+ * Where one `###` section ends and the next opens: a silence runs long, or a
+ * section has run for minutes (a call never goes quiet) and a new voice, a
+ * pause or a new screen comes along.
+ */
+function chapterBreaks(lines: Line[], shots: Shot[] = []): number[] {
   const breaks: number[] = []
   let reach = lines[0]?.to ?? 0
+  let opened = lines[0]?.pos ?? 0
+  // A new screen: a frame where the whole picture changed (no change box), not a detail or a drift.
+  const screens = shots
+    .filter(
+      (s) =>
+        s.frame.reason === 'change' && !s.frame.change && !s.frame.detail && (s.frame.dist ?? 0) > 0
+    )
+    .map((s) => s.pos)
+  const lastPos = lines[lines.length - 1]?.pos ?? 0
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i]
-    if (!line) continue
-    if (line.pos - reach > CHAPTER_GAP_MS) breaks.push(line.from)
+    const prev = lines[i - 1]
+    if (!line || !prev) continue
+    if (line.pos - reach > CHAPTER_GAP_MS) {
+      breaks.push(line.from)
+      opened = line.pos
+    } else {
+      const long = line.pos - opened
+      const turn = line.seg.speaker !== undefined && line.seg.speaker !== prev.seg.speaker
+      const pause = line.pos - prev.end >= SECTION_PAUSE_MS
+      const screen = screens.some((p) => p > prev.pos && p <= line.pos)
+      const tail = lastPos - line.pos < SECTION_TAIL_MS
+      if (
+        !tail &&
+        (long >= SECTION_HARD_MS || (long >= SECTION_SOFT_MS && (turn || pause || screen)))
+      ) {
+        // Opens just before the line (frames leading into it belong to it), never before the line ahead of it.
+        breaks.push(Math.max(line.from, prev.pos + 1))
+        opened = line.pos
+      }
+    }
     reach = Math.max(reach, line.to)
   }
   return [...new Set(breaks)].sort((a, b) => a - b)
+}
+
+/**
+ * What opens a section: the first thing of substance said there (a line of a
+ * few words, not "Okay."), by whom when that matters.
+ */
+function openingWords(opener: Line, labelSpeakers: boolean, lines: Line[] = []): string {
+  const at = lines.indexOf(opener)
+  const ahead = at < 0 ? [opener] : lines.slice(at, at + HEADING_LOOKAHEAD)
+  const said =
+    ahead.find((l) => l.seg.text.split(/\s+/).filter(Boolean).length >= HEADING_WORDS) ?? opener
+  const who =
+    labelSpeakers && said.seg.speaker !== undefined
+      ? `${speakerTag(said.seg.speaker, said.rec.meta.speakers)}: `
+      : ''
+  return `${who}"${truncate(said.seg.text, 70)}"`
+}
+
+/**
+ * The sections of a long recording, listed up top so a reader can go straight
+ * to one. Only once there are CONTENTS_MIN or more.
+ */
+function contents(lines: Line[], shots: Shot[], labelSpeakers: boolean): string[] {
+  const breaks = chapterBreaks(lines, shots)
+  if (breaks.length + 1 < CONTENTS_MIN) return []
+  const openers: Line[] = []
+  const first = lines[0]
+  if (first) openers.push(first)
+  for (const at of breaks) {
+    const opener = lines.find((l) => l.pos >= at)
+    if (opener && !openers.includes(opener)) openers.push(opener)
+  }
+  const end = Math.max(...lines.map((l) => l.end), ...shots.map((s) => s.pos))
+  const out = ['## Sections', '']
+  openers.forEach((opener, i) => {
+    const until = openers[i + 1]?.pos ?? end
+    const said = lines.filter(
+      (l) => l.pos >= opener.pos && l.pos < (openers[i + 1]?.pos ?? Infinity)
+    ).length
+    const seen = shots.filter((s) => s.pos >= opener.pos && s.pos < until).length
+    const counts = `${said} line${said === 1 ? '' : 's'}, ${seen} frame${seen === 1 ? '' : 's'}`
+    out.push(
+      `- **${span(opener.pos, until)}** ${openingWords(opener, labelSpeakers, lines)} · ${counts}`
+    )
+  })
+  out.push('')
+  return out
 }
 
 /** ` · shows: …` when a model captioned this frame. */
@@ -882,7 +1014,7 @@ function timeline(
   ]
   entries.sort((a, b) => a.pos - b.pos || a.rank - b.rank)
 
-  const breaks = chapterBreaks(lines)
+  const breaks = chapterBreaks(lines, shots)
   const out: string[] = []
   let chapter = 0
   let under: Shot | undefined
@@ -927,7 +1059,8 @@ function timeline(
       flush()
       const opener = lines.find((l) => l.pos >= (breaks[chapter] ?? 0))
       chapter++
-      if (opener) out.push('', `### ${mmss(opener.pos)} · "${truncate(opener.seg.text, 70)}"`, '')
+      if (opener)
+        out.push('', `### ${mmss(opener.pos)} · ${openingWords(opener, labelSpeakers, lines)}`, '')
     }
     if (entry.rank === -1) {
       flush()
@@ -949,7 +1082,9 @@ function timeline(
       const line = entry.line
       const best = bestFor(line, shots, worth)
       const see = best && best.key !== under?.key ? ` → \`${best.path}\`` : ''
-      out.push(`  > **${span(line.pos, line.end)}** ${labeledText(line.seg, labelSpeakers)}${see}`)
+      out.push(
+        `  > **${span(line.pos, line.end)}** ${labeledText(line.seg, labelSpeakers, line.rec.meta.speakers)}${see}`
+      )
     } else {
       flush()
       const ev = entry.trace.ev
@@ -1033,6 +1168,8 @@ export function buildReport(
     out.push('')
   }
 
+  out.push(...contents(lines, shots, labelSpeakers))
+
   const sheets = contactSheets(spans)
   // Format 1 and live-recorded sheets were drawn without outlines; never promise one on them.
   const boxed = takes.every((r) => !r.meta.frames.length || hasChangeBoxes(r.meta))
@@ -1092,7 +1229,7 @@ export function buildTranscriptTxt(rec: RecordingMeta): string {
   if (!rec.transcript.length) return '(no narration)\n'
   const label = speakerSet(rec.transcript).size >= 2
   const lines = spokenWindows(rec).map(
-    (s) => `[${mmss(s.seg.t)}–${mmss(s.end)}] ${labeledText(s.seg, label)}`
+    (s) => `[${mmss(s.seg.t)}–${mmss(s.end)}] ${labeledText(s.seg, label, rec.speakers)}`
   )
   return `${lines.join('\n')}\n`
 }
@@ -1127,6 +1264,8 @@ export function buildRecordingJson(session: Session, recording: Recording, url?:
         video: rec.videoFile,
         transcriber,
         transcriberLabel: rec.transcriberLabel,
+        ...(rec.transcriberRequestId ? { transcriberRequestId: rec.transcriberRequestId } : {}),
+        ...(rec.speakers?.length ? { speakers: rec.speakers } : {}),
         ...(rec.polished ? { polished: true } : {}),
         transcriptReviewed: Boolean(rec.reviewed),
         eventScope: rec.eventScope,
@@ -1272,10 +1411,14 @@ export function buildManifestTxt(
   }
   for (const part of parts) {
     lines.push(`--- transcript: ${recDirName(part.index)} (${mmss(part.meta.durationMs)}) ---`)
+    const label = speakerSet(part.meta.transcript).size >= 2
     lines.push(
       part.meta.transcript.length
         ? spokenWindows(part.meta)
-            .map((s) => `[${mmss(s.seg.t)}–${mmss(s.end)}] ${s.seg.text}`)
+            .map(
+              (s) =>
+                `[${mmss(s.seg.t)}–${mmss(s.end)}] ${labeledText(s.seg, label, part.meta.speakers)}`
+            )
             .join('\n')
         : '(none)'
     )
