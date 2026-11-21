@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 /**
- * Transcripts already paid for. A Deepgram response is kept raw, keyed by the
+ * Transcripts already paid for (or already computed, offline). A Deepgram response is kept raw, keyed by the
  * file's content hash and the exact request (model, language, keyterms…), so
  * a re-run of the same file with the same options never bills again, and a
  * better mapping of words to lines still applies to an old answer.
@@ -20,13 +20,20 @@ export function transcriptKey(fileHash: string, request: string): string {
   return createHash('sha256').update(`${fileHash}\n${request}`).digest('hex')
 }
 
-function pathOf(key: string, env?: NodeJS.ProcessEnv): string {
-  return join(cacheDir(env), 'deepgram', `${key}.json`)
+/** Each engine keeps its answers in its own folder: `deepgram` (paid for) and `offline` (computed here). */
+export type CacheSpace = 'deepgram' | 'offline'
+
+function pathOf(key: string, env?: NodeJS.ProcessEnv, space: CacheSpace = 'deepgram'): string {
+  return join(cacheDir(env), space, `${key}.json`)
 }
 
-export function readCached(key: string, env?: NodeJS.ProcessEnv): unknown {
+export function readCached(
+  key: string,
+  env?: NodeJS.ProcessEnv,
+  space: CacheSpace = 'deepgram'
+): unknown {
   try {
-    const value: unknown = JSON.parse(readFileSync(pathOf(key, env), 'utf8'))
+    const value: unknown = JSON.parse(readFileSync(pathOf(key, env, space), 'utf8'))
     return value
   } catch {
     return null
@@ -34,9 +41,14 @@ export function readCached(key: string, env?: NodeJS.ProcessEnv): unknown {
 }
 
 /** Written whole or not at all: a crash mid-write must not leave half a JSON to read later. */
-export function writeCached(key: string, raw: unknown, env?: NodeJS.ProcessEnv): string {
-  const path = pathOf(key, env)
-  mkdirSync(join(cacheDir(env), 'deepgram'), { recursive: true })
+export function writeCached(
+  key: string,
+  raw: unknown,
+  env?: NodeJS.ProcessEnv,
+  space: CacheSpace = 'deepgram'
+): string {
+  const path = pathOf(key, env, space)
+  mkdirSync(join(cacheDir(env), space), { recursive: true })
   const tmp = `${path}.${process.pid}.tmp`
   writeFileSync(tmp, JSON.stringify(raw))
   renameSync(tmp, path)

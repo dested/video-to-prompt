@@ -1,5 +1,26 @@
 # Updates
 
+## 2026-11-20 — 1.5.0: offline mode (`vtp --offline`), batches (`--each`), `vtp offline setup`
+
+Asked (Sal, via the W:\code session for life-archive; approved 2026-11-20): an offline vtp for a
+private archive, nothing to any cloud service. `--offline` / `VTP_OFFLINE=1`: Whisper large-v3 in
+whisper.cpp v1.9.5 + CUDA (beam 5, Silero VAD, 10-minute chunks at quiet points) and a local
+diarizer (sherpa-onnx: pyannote 3.0 + WeSpeaker, CPU worker) or `--no-speakers` ("speakers not
+separated (offline)"); every non-loopback fetch refused for the run; content-hash cache in
+`cache/offline`. `--each` (a folder per file, one engine load, NDJSON with `--json`, carries on past
+a bad file), `--skip-existing`. `vtp offline setup` (builds the engine, sha-checked model downloads,
+GPU proof), `vtp doctor --offline`. Library: `distillFiles({ offline })`, a shared `transcriber`,
+`./node` exports the offline module. 130 tests, 1 skipped unless VTP_TEST_TWO_SPEAKERS names a
+two-voice wav (fake whisper-server e2e; real diarizer passes on sherpa's
+public two-speaker clip).
+**Not verified:** the real engine. Installing the CUDA toolkit (apt) or a private toolchain was
+refused by the session's permission classifier, so whisper.cpp was never built here and there's no
+speed number yet. Models are downloaded in `~/.local/share/video-to-prompt/offline/models`. To
+finish: install `cuda-toolkit` + `cmake` (NVIDIA apt repo for ubuntu2604), run `vtp offline setup`.
+Touched: src/node/offline/* (new), src/node/distill.ts, src/node/cache.ts, src/node/errors.ts,
+src/node/index.ts, src/cli/vtp.ts, test/unit/offline.test.ts, test/node/offline.test.ts,
+test/node/fake-whisper-server.ts, package.json, bun.lock, README.md, cliffnotes.md, decisions.md
+
 ## 2026-11-20 — 1.4.0: built-in Deepgram transcription, the `vtp` CLI, the node entry
 
 Asked (Sal, via the W:\code session, board #799): "video-to-prompt doesnt do any transcription??? …

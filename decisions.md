@@ -257,3 +257,62 @@ re-bill. `RecordingMeta.speakers` (`{ id, name?, talkMs }`, format 2, additive) 
 15 s silence rule gave a 37-minute call one section; long recordings now break every ~4 minutes at
 a turn, pause or new screen (never in the last minute), headed by the first substantive line, and
 listed up top under "Sections".
+
+## 2026-11-20 — Offline mode: Whisper large-v3 on whisper.cpp + CUDA, Silero VAD in front
+
+**Why:** Sal's life archive (home videos, game streams with music, two people on one mic) must
+never reach a cloud service, and every recording goes through `vtp` (approved 2026-11-20). The
+bar was accuracy on long, messy, real-world audio, with timestamps and language auto-detect, on an
+RTX 4090, with the CLI staying TypeScript. Whisper large-v3 is no longer first on clean
+leaderboards, but it's the one model that meets every requirement: 99 languages with detection,
+native segment and token timestamps, the widest exposure to noisy and musical audio, and a mature
+C++ engine (whisper.cpp v1.9.5, CUDA, flash attention, built-in Silero VAD whose timestamps map
+back to the original audio). Settings: beam 5 (OpenAI's reference decoder), no cross-window text
+context (whisper-server's default; it stops repetition loops spreading), non-speech tokens
+suppressed, VAD v6.2.0, whisper's own no-speech rule, and a loop filter. Long takes go to the
+server in ~10-minute chunks cut at the quietest second near each mark: each is a progress step, no
+HTTP timeout ever sees an hour of decoding, and a cut never lands inside a word. `large-v3-turbo`
+is offered for speed. The server binds 127.0.0.1 on a free port and is started once per process,
+so a batch loads the model once.
+**Rejected:** NVIDIA Nemotron 3.5 Transcribe (Oct 2026; best clean WER and built-in speaker tags,
+but 30B total parameters, so only a 4-bit quant fits 24 GB; NVIDIA supports it only on vLLM or
+SGLang (Python); a one-hour cap per request; can loop). Qwen3-ASR-1.7B (top clean WER, but
+timestamps need a separate forced aligner that covers 11 languages, and the C++ runtimes (CrispASR)
+are young). Parakeet-TDT-0.6B-v3 (fast and accurate, but 25 European languages only). Cohere
+Transcribe (no timestamps, no language detection). faster-whisper/WhisperX (a Python sidecar,
+outside the stack). Revisit Nemotron/Qwen3 when a C++ engine with timestamps matures: the engine
+is one module (`src/node/offline/whisper.ts`) behind the `Transcriber` interface.
+
+## 2026-11-20 — Offline speakers: pyannote 3.0 + WeSpeaker on sherpa-onnx, CPU, in a worker
+
+**Why:** a local diarizer that needs no Python. `sherpa-onnx-node` (an optional peer like
+`@napi-rs/canvas`, prebuilt, no system libraries) runs pyannote segmentation 3.0 (MIT) and
+WeSpeaker ResNet34-LM embeddings (VoxCeleb). Its call is synchronous, so it runs in a worker
+thread, alongside Whisper on the GPU. Tuned on sherpa's public two-speaker clip: clustering
+threshold 0.6 (0.5 found 3 voices, 0.7 found 1), window shift 0.25 (pyannote's 0.1 ran 8× realtime
+on 16 threads, 0.25 runs 20× (an hour in about three minutes) and found the same two voices). Words
+take the voice whose turns cover most of them.
+**Rejected:** Rev's reverb-diarization (non-commercial licence), pyannote community-1 (Python),
+whisper.cpp's tinydiarize (English small model only) and stereo diarization (needs a channel per
+person).
+
+## 2026-11-20 — Offline means a guard, not a promise: loopback-only fetch, setup as the only network step
+
+**Why:** "no network call of any kind; fail loudly instead". While an offline run (or a whole
+`--each` batch) lasts, `globalThis.fetch` refuses any non-loopback host with
+`OfflineViolationError`, so a Deepgram path added later fails the run instead of sending audio.
+The engine child gets an environment with no proxies and the hub-offline flags. Before reading a
+file, `offlinePreflight` checks the engine, model, VAD and diarizer models and names the fix.
+`VTP_OFFLINE=1` makes every run offline, for a caller (life-archive) that must never forget the
+flag. Models download only in `vtp offline setup`, each checked against a pinned sha256.
+
+## 2026-11-20 — The engine is built from source against the system CUDA toolkit
+
+**Why:** whisper.cpp ships no Linux CUDA binaries, so setup builds the pinned release with
+`-DGGML_CUDA=ON` for the detected GPU's compute capability, statically linked to itself, choosing
+an older `g++-N` when the CUDA release can't take the default compiler. It needs `nvcc` and `cmake`
+on the machine; without them, setup still downloads the models and says what to install. A
+whisper-server built any other way plugs in through `VTP_WHISPER_SERVER`.
+**Not done:** having setup fetch a private CUDA toolchain (NVIDIA's redistributable archives or
+conda-forge) so it needs no sudo. The session that built this wasn't permitted to install a
+toolchain, so that's Sal's call (see updates.md).

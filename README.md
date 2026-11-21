@@ -25,6 +25,7 @@ vtp part1.webm part2.webm -o ./bug-report                # several takes, laid e
 vtp memo.m4a --no-frames                                 # audio only: transcript and report
 vtp name ./call-vtp 1=Sal 2=Steven                       # name the voices (never re-bills)
 vtp doctor                                               # ffmpeg, canvas, the key, the cache
+vtp --offline memo.m4a                                   # Whisper on your own GPU, nothing leaves
 ```
 
 It reads anything ffmpeg reads (mp4, mov, mkv, webm, m4a, wav, mp3, flac, ogg). Progress goes to
@@ -50,6 +51,36 @@ Every error says what to do next. `vtp <command> --help` covers each command.
   `rec-NN/walkthrough.<ext>` (`--video copy|none`).
 - **Speed**: the picture is read while the words are transcribed. A 37-minute 1080p call takes
   about a minute and a half.
+
+### Offline mode
+
+```sh
+vtp offline setup                                        # once: build the engine, download models
+vtp doctor --offline                                     # exit 0 when an offline run will work
+vtp --offline home-video.mp4                             # nothing leaves this machine
+vtp --offline --each ~/videos/*.mp4 -o ./archive --skip-existing --json   # a batch, NDJSON out
+```
+
+`--offline` (or `VTP_OFFLINE=1` in the environment) does everything above with no network call
+of any kind: Whisper large-v3 in whisper.cpp on the local NVIDIA GPU, Silero VAD in front of it
+(so music and silence don't turn into invented words), and a local diarizer (pyannote
+segmentation 3.0 + WeSpeaker ResNet34-LM via `sherpa-onnx-node`, on the CPU, in parallel with the
+GPU) for speaker labels. Any `fetch` to a non-loopback host is refused while the run lasts, so a
+leak fails the run instead of happening. `--no-speakers` skips the diarizer (the report then says
+"speakers not separated (offline)"). `--lang` defaults to `auto`; `--model large-v3-turbo` trades
+some accuracy for speed. Long recordings are sent to the engine in ~10-minute pieces cut at quiet
+moments, and answers are cached by content hash like Deepgram's.
+
+`vtp offline setup` is the only step that downloads: it builds whisper.cpp (pinned release) with
+CUDA, which needs the CUDA toolkit (`nvcc`, cuBLAS) and `cmake`, then fetches each model and checks
+it against its sha256, and finally loads the model on the GPU once to prove it. Everything lives in
+`$VTP_OFFLINE_DIR` (default `~/.local/share/video-to-prompt/offline`). Already have a CUDA build of
+whisper.cpp? Point `VTP_WHISPER_SERVER` at its `whisper-server`.
+
+`--each` treats every file as its own recording (one folder per file under `--out`), keeps the
+model loaded for the whole batch, carries on past a bad file, and with `--json` prints one JSON
+line per file as it finishes. `--no-frames` is transcript-only, for callers that pick their own
+keyframes.
 
 Install from a checkout: `bun install`, then put a two-line wrapper on your PATH
 (`exec bun /path/to/video-to-prompt/src/cli/vtp.ts "$@"`), or `npm i -g @dested/video-to-prompt`

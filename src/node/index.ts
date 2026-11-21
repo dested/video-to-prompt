@@ -1,7 +1,8 @@
 /**
  * @dested/video-to-prompt/node — the same pipeline on a server or a terminal:
  * ffmpeg reads the media, @napi-rs/canvas draws (loaded only when frames are
- * wanted), Deepgram transcribes with the key this process holds. The `vtp`
+ * wanted), Deepgram transcribes with the key this process holds, or, offline,
+ * Whisper runs on this machine's GPU and nothing leaves it. The `vtp`
  * CLI is a thin shell over `distillFiles` and `rebuildFolder`.
  *
  * Node 20+ or Bun. Never import this from a browser bundle; `.` is the
@@ -15,8 +16,10 @@ export {
   vtpReportOptions,
   type DistillFilesOptions,
   type DistillFilesResult,
+  type FileTranscriber,
   type RebuildResult,
   type SpeakerNames,
+  type TakeHeard,
   type TakeSummary,
   type VideoMode,
   type VtpProgress,
@@ -57,7 +60,15 @@ export {
   requireDeepgramKey,
   type ResolvedKey,
 } from './env.js'
-export { cacheDir, readCached, transcriptKey, writeCached } from './cache.js'
-export { MissingDependencyError, MissingKeyError, UsageError, VtpError } from './errors.js'
+export { cacheDir, readCached, transcriptKey, writeCached, type CacheSpace } from './cache.js'
+export {
+  MissingDependencyError,
+  MissingKeyError,
+  OfflineViolationError,
+  UsageError,
+  VtpError,
+} from './errors.js'
+/** Offline mode: Whisper on the local GPU, a local diarizer, nothing over the network. */
+export * from './offline/index.js'
 /** Server side of the browser path: trade the key for a short-lived token a browser may hold. */
 export { mintDeepgramToken } from '../deepgram.js'

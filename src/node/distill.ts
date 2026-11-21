@@ -34,6 +34,14 @@ import { readCached, transcriptKey, writeCached } from './cache.js'
 import { requireDeepgramKey } from './env.js'
 import { UsageError, VtpError } from './errors.js'
 import { encodeFlac } from './ffmpeg.js'
+import { enforceOffline } from './offline/guard.js'
+import {
+  LOCAL_TRANSCRIBER_ID,
+  localTranscriber,
+  NOT_SEPARATED,
+  type LocalTranscriber,
+  type LocalTranscriberOptions,
+} from './offline/transcriber.js'
 import { nodePlatform, type NodeActivity, type NodeClip } from './platform.js'
 
 /**
@@ -46,13 +54,37 @@ import { nodePlatform, type NodeActivity, type NodeClip } from './platform.js'
 
 export type VideoMode = 'link' | 'copy' | 'none'
 
+/** What a transcriber can say about one take after it ran: what it cost, where the words came from. */
+export interface TakeHeard {
+  fromCache: boolean
+  /** Audio a paid engine billed, ms. */
+  billedMs?: number
+  /** Languages the engine heard, in order (offline: Whisper's names, "english"). */
+  languages?: string[]
+  /** False when no diarizer ran (offline with --no-speakers). */
+  speakersSeparated?: boolean
+}
+
+/** A transcriber handed to `distillFiles` (one shared across a batch), optionally reporting per take. */
+export interface FileTranscriber extends Transcriber {
+  heard?(clipIndex: number): TakeHeard | undefined
+}
+
 export interface DistillFilesOptions {
   /** The folder to write. Created; a previous output there is replaced. */
   out: string
   /** The report's title. Default: the first file's name without its extension. */
   title?: string
-  /** Transcribe with Deepgram. Default true. */
+  /** Transcribe (Deepgram, or the local engine when `offline`). Default true. */
   transcribe?: boolean
+  /**
+   * Nothing leaves the machine: Whisper on the local GPU instead of Deepgram,
+   * and every non-loopback fetch refused for the length of the call. `true`
+   * for the defaults, or the local transcriber's options.
+   */
+  offline?: boolean | LocalTranscriberOptions
+  /** Use this transcriber instead of building one (a batch shares one, so the model loads once). */
+  transcriber?: FileTranscriber
   /** Keyframes and contact sheets. Default true. */
   frames?: boolean
   deepgram?: DeepgramOptions & { apiKey?: string }
@@ -80,9 +112,13 @@ export interface TakeSummary {
   speakers: { id: number; name?: string; talkMs?: number }[]
   transcriber?: string
   requestId?: string
-  /** Audio Deepgram billed for this take, ms; 0 when the transcript came from the cache. */
+  /** Audio Deepgram billed for this take, ms; 0 when the transcript came from the cache or offline. */
   billedMs: number
   fromCache: boolean
+  /** Offline: the languages Whisper heard. */
+  languages?: string[]
+  /** Offline: false when the voices weren't told apart. */
+  speakersSeparated?: boolean
 }
 
 export interface DistillFilesResult {
@@ -101,6 +137,8 @@ export interface DistillFilesResult {
   requestIds: string[]
   billedMinutes: number
   fromCache: boolean
+  /** The run was offline: nothing left the machine. */
+  offline: boolean
   takes: TakeSummary[]
   wallMs: number
 }
@@ -176,17 +214,23 @@ export function vtpReportOptions(
   const picture = takes.some((r) => r.meta.frames.length || r.meta.sampled)
   const voices = Math.max(0, ...takes.map((r) => r.meta.speakers?.length ?? 0))
   const said = takes.some((r) => r.meta.transcript.length)
+  // Offline without a diarizer: one voice or five, nobody counted them.
+  const unseparated =
+    !takes.some((r) => r.meta.speakers?.length) &&
+    takes.some((r) => r.meta.transcriber === LOCAL_TRANSCRIBER_ID)
   const intro = !said
     ? picture
       ? 'A screen recording with no speech in it.'
       : 'An audio recording.'
-    : voices >= 2
-      ? picture
-        ? `A screen recording of a conversation: ${voices} voices, transcribed with who said what, beside keyframes of what was on screen.`
-        : `An audio recording of a conversation: ${voices} voices, transcribed with who said what.`
-      : picture
-        ? 'A narrated screen recording: one voice talking over what was on screen.'
-        : 'An audio recording: one voice, transcribed.'
+    : unseparated
+      ? `${picture ? 'A video with speech' : 'An audio recording'}, transcribed on this machine; ${NOT_SEPARATED}.`
+      : voices >= 2
+        ? picture
+          ? `A screen recording of a conversation: ${voices} voices, transcribed with who said what, beside keyframes of what was on screen.`
+          : `An audio recording of a conversation: ${voices} voices, transcribed with who said what.`
+        : picture
+          ? 'A narrated screen recording: one voice talking over what was on screen.'
+          : 'An audio recording: one voice, transcribed.'
   return {
     source: 'vtp (video-to-prompt)',
     intro,
@@ -221,9 +265,56 @@ export async function distillFiles(
   }))
   const title = opts.title?.trim() || basename(paths[0] ?? 'recording', extname(paths[0] ?? ''))
 
+  const offline = Boolean(opts.offline)
+  // Offline with no transcriber handed in: one of our own, stopped when this call ends.
+  const own: LocalTranscriber | undefined =
+    transcribe && offline && !opts.transcriber
+      ? localTranscriber({
+          ...(typeof opts.offline === 'object' ? opts.offline : {}),
+          cache: opts.cache ?? true,
+        })
+      : undefined
+  const release = offline ? enforceOffline() : null
+  try {
+    return await distillWithin(opts, {
+      out,
+      videoMode,
+      transcribe,
+      frames,
+      clips,
+      title,
+      started,
+      offline,
+      given: opts.transcriber ?? own,
+    })
+  } finally {
+    await own?.close()
+    release?.()
+  }
+}
+
+interface Prepared {
+  out: string
+  videoMode: VideoMode
+  transcribe: boolean
+  frames: boolean
+  clips: NodeClip[]
+  title: string
+  started: number
+  offline: boolean
+  /** The transcriber to use; absent means Deepgram (never offline: distillFiles always hands one in then). */
+  given: FileTranscriber | undefined
+}
+
+async function distillWithin(
+  opts: DistillFilesOptions,
+  { out, videoMode, transcribe, frames, clips, title, started, offline, given }: Prepared
+): Promise<DistillFilesResult> {
   const heard = new Map<number, DeepgramHeard>()
-  let transcriber: Transcriber | undefined
-  if (transcribe) {
+  let transcriber: FileTranscriber | undefined
+  if (transcribe && given) {
+    transcriber = given
+  } else if (transcribe && !offline) {
     const apiKey = opts.deepgram?.apiKey ?? requireDeepgramKey().key
     const request = deepgramParams(opts.deepgram).toString()
     const useCache = opts.cache ?? true
@@ -244,6 +335,11 @@ export async function distillFiles(
         if (clip) heard.set(clip.index, h)
       },
     })
+  }
+  const heardOf = (index: number): TakeHeard | undefined => {
+    const h = heard.get(index)
+    if (h) return { fromCache: h.fromCache, billedMs: h.billedMs }
+    return transcriber?.heard?.(index)
   }
 
   prepareOut(out)
@@ -282,7 +378,7 @@ export async function distillFiles(
   })
 
   const takes: TakeSummary[] = result.takes.map((take, i) => {
-    const h = heard.get(take.index)
+    const h = heardOf(take.index)
     return {
       part: take.index,
       source: sources[i] ?? '',
@@ -293,8 +389,10 @@ export async function distillFiles(
       speakers: take.meta.speakers ?? [],
       ...(take.meta.transcriberLabel ? { transcriber: take.meta.transcriberLabel } : {}),
       ...(take.meta.transcriberRequestId ? { requestId: take.meta.transcriberRequestId } : {}),
-      billedMs: h && !h.fromCache ? h.billedMs : 0,
+      billedMs: h && !h.fromCache ? (h.billedMs ?? 0) : 0,
       fromCache: Boolean(h?.fromCache),
+      ...(h?.languages?.length ? { languages: h.languages } : {}),
+      ...(h?.speakersSeparated !== undefined ? { speakersSeparated: h.speakersSeparated } : {}),
     }
   })
   const billedMs = takes.reduce((n, t) => n + t.billedMs, 0)
@@ -314,6 +412,7 @@ export async function distillFiles(
     requestIds: takes.flatMap((t) => (t.requestId ? [t.requestId] : [])),
     billedMinutes: Math.round((billedMs / 60000) * 100) / 100,
     fromCache: takes.some((t) => t.fromCache) && billedMs === 0,
+    offline,
     takes,
     wallMs: Date.now() - started,
   }

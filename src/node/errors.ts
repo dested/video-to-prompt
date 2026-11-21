@@ -36,3 +36,11 @@ export class UsageError extends VtpError {
     this.name = 'UsageError'
   }
 }
+
+/** Offline mode caught something about to leave the machine, and stopped it. Exit 1. */
+export class OfflineViolationError extends VtpError {
+  constructor(message: string, hint?: string) {
+    super(message, hint)
+    this.name = 'OfflineViolationError'
+  }
+}

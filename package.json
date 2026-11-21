@@ -1,7 +1,7 @@
 {
   "name": "@dested/video-to-prompt",
-  "version": "1.4.0",
-  "description": "Turn any recording (a call, a narrated screen recording, a voice memo) into an agent-ready prompt package: speaker-labelled transcript (Deepgram), the keyframes that matter, contact sheets with changes outlined, and a markdown report built for a model to read. Browser library + Node entry + the vtp CLI.",
+  "version": "1.5.0",
+  "description": "Turn any recording (a call, a narrated screen recording, a voice memo) into an agent-ready prompt package: speaker-labelled transcript (Deepgram, or offline: Whisper on your own GPU), the keyframes that matter, contact sheets with changes outlined, and a markdown report built for a model to read. Browser library + Node entry + the vtp CLI.",
   "type": "module",
   "license": "MIT",
   "author": "Sal Aiello (https://github.com/dested)",
@@ -15,10 +15,12 @@
     "keyframes",
     "llm",
     "meeting",
+    "offline",
     "prompt",
     "screen-recording",
     "transcript",
-    "webcodecs"
+    "webcodecs",
+    "whisper"
   ],
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -62,6 +64,7 @@
     "playwright-core": "1.65.0",
     "prettier": "^3.8.3",
     "rimraf": "^6.0.1",
+    "sherpa-onnx-node": "2.0.2",
     "typescript": "^5.7.0"
   },
   "dependencies": {
@@ -69,10 +72,14 @@
     "zod": "^4.6.7"
   },
   "peerDependencies": {
-    "@napi-rs/canvas": ">=0.1.60"
+    "@napi-rs/canvas": ">=0.1.60",
+    "sherpa-onnx-node": ">=2.0.2"
   },
   "peerDependenciesMeta": {
     "@napi-rs/canvas": {
+      "optional": true
+    },
+    "sherpa-onnx-node": {
       "optional": true
     }
   }

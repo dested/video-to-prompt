@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
 import { DEEPGRAM_MODEL, mintDeepgramToken } from '../deepgram.js'
@@ -15,8 +15,32 @@ import {
   type VtpProgress,
 } from '../node/distill.js'
 import { findDeepgramKey, KEY_HINT, PACKAGE_ROOT, requireDeepgramKey } from '../node/env.js'
-import { MissingDependencyError, MissingKeyError, UsageError, VtpError } from '../node/errors.js'
+import {
+  MissingDependencyError,
+  MissingKeyError,
+  OfflineViolationError,
+  UsageError,
+  VtpError,
+} from '../node/errors.js'
 import { ffmpegVersion } from '../node/ffmpeg.js'
+import {
+  DEFAULT_WHISPER_MODEL,
+  isWhisperModel,
+  offlineDir,
+  WHISPER_CPP_VERSION,
+  WHISPER_MODELS,
+  type WhisperModel,
+} from '../node/offline/catalog.js'
+import { enforceOffline } from '../node/offline/guard.js'
+import { offlineSetup, type SetupEvent } from '../node/offline/setup.js'
+import { offlineChecks, offlinePreflight } from '../node/offline/status.js'
+import {
+  localTranscriber,
+  NOT_SEPARATED,
+  whisperLanguage,
+  type LocalTranscriber,
+  type LocalTranscriberOptions,
+} from '../node/offline/transcriber.js'
 import { slugify } from '../slug.js'
 
 /**
@@ -47,9 +71,11 @@ const HELP: Record<string, string> = {
 
 usage:
   vtp <file...> [options]          distill one recording, or several takes on one clock
+  vtp <file...> --each [options]   distill each file on its own (a batch; one folder per file)
   vtp name <folder> N=Name...      name the voices (1=Sal 2=Steven; rec-02:1=Sal for one part)
   vtp report <folder>              rewrite report.md, MANIFEST and transcripts from recording.json
-  vtp doctor                       check ffmpeg, @napi-rs/canvas and the Deepgram key
+  vtp doctor [--offline]           check ffmpeg, @napi-rs/canvas, the Deepgram key, offline mode
+  vtp offline setup                build the local engine and download its models (offline mode)
   vtp token [--ttl 60]             mint a short-lived Deepgram token (for a browser distill)
   vtp <command> --help             options for one command
 
@@ -60,11 +86,18 @@ options:
   -o, --out <dir>        where to write (default: ./<title>-vtp, or $VTP_OUT_DIR/<title>)
   -t, --title <text>     the report's title (default: the first file's name)
       --terms <a,b,...>  names and jargon to listen for: people, products, places (repeatable)
-      --lang <tag>       spoken language, BCP-47 (default en; "multi" for mixed languages)
-      --model <name>     Deepgram model (default ${DEEPGRAM_MODEL})
-      --no-frames        words only: no keyframes or contact sheets
-      --no-transcribe    frames only: no Deepgram request
+      --lang <tag>       spoken language, BCP-47 (default en; "multi" for mixed languages;
+                         offline default auto: Whisper detects it)
+      --model <name>     Deepgram model (default ${DEEPGRAM_MODEL}); offline, the Whisper model
+                         (${Object.keys(WHISPER_MODELS).join(', ')}; default ${DEFAULT_WHISPER_MODEL})
+      --offline          nothing leaves this machine: Whisper on the local GPU, see below
+      --no-speakers      offline: don't tell voices apart (skips the local diarizer)
+      --no-frames        words only: no keyframes or contact sheets (transcript-only)
+      --no-transcribe    frames only: no transcription at all
       --no-cache         transcribe again even when this file was heard before (bills again)
+      --each             every file is its own recording, in its own folder under --out
+                         (default: the current folder); one engine load for the whole batch
+      --skip-existing    with --each: skip a file whose folder already has a report.md
       --video <mode>     link (default: symlink the source in), copy, or none
       --crop <x,y,w,h>   read only this part of the picture, as fractions (0,0,0.8,1)
       --sheet-width <px> contact sheet width (default 2000; 2576 for API readers)
@@ -78,11 +111,22 @@ The Deepgram key comes from DEEPGRAM_API_KEY, else ${join(PACKAGE_ROOT, '.env')}
 Transcripts are cached by content hash in ${cacheDir()}: a re-run with the same
 options never bills twice.
 
+offline mode (--offline, or VTP_OFFLINE=1 in the environment):
+  Whisper ${DEFAULT_WHISPER_MODEL} runs in whisper.cpp on this machine's NVIDIA GPU (Silero VAD in
+  front of it), and a local diarizer (pyannote 3.0 + WeSpeaker, CPU) tells voices
+  apart. No network call of any kind: no Deepgram, no telemetry, no model download.
+  Anything that tries is refused and the run fails. Set it up once (this step does
+  download): vtp offline setup. Check it: vtp doctor --offline.
+  Engine and models live in ${offlineDir()} (VTP_OFFLINE_DIR moves it;
+  VTP_WHISPER_SERVER points at a whisper-server you built yourself).
+  With --each, --json prints one JSON line per file as it finishes.
+
 examples:
   vtp call.mp4 --terms "Steven,DaySmart,LUCY" --json
   vtp part1.webm part2.webm -o ./bug-report
   vtp memo.m4a --no-frames
   vtp name ./call-vtp 1=Sal 2=Steven
+  vtp --offline --each ~/videos/*.mp4 -o ./archive --skip-existing --json
 `,
   name: `vtp name <folder> N=Name...
 
@@ -104,12 +148,32 @@ folder's recording.json files (after a library update, or a hand edit).
 
 options: --json, -q/--quiet, -h/--help
 `,
-  doctor: `vtp doctor
+  doctor: `vtp doctor [--offline]
 
 Checks ffmpeg and ffprobe, @napi-rs/canvas, the Deepgram key (fingerprint
-only), and the cache folder. Exit 0 when a full run would work, 3 otherwise.
+only), the cache folder, and offline mode (GPU, engine, model, VAD, diarizer).
+Never loads a model or touches the network.
 
-options: --json, -h/--help
+Exit 0 when a full run would work, 3 otherwise. With --offline, exit 0 when an
+offline run would work (the Deepgram key doesn't count).
+
+options: --offline, --model <whisper model> (with --offline), --json, -h/--help
+`,
+  offline: `vtp offline setup [--model ${DEFAULT_WHISPER_MODEL}] [--no-speakers]
+
+Make offline mode ready: build whisper.cpp ${WHISPER_CPP_VERSION} with CUDA, download the
+Whisper model, Silero VAD and the diarizer's two models (each checked against
+its sha256), then load the model once on the GPU to prove it. Idempotent: run
+it again and only what's missing is fetched. This is the only offline step that
+uses the network.
+
+Needs: an NVIDIA GPU, and to build the engine the CUDA toolkit (nvcc, cuBLAS)
+and cmake. Or build whisper.cpp yourself (-DGGML_CUDA=1) and set
+VTP_WHISPER_SERVER to its whisper-server; setup then only downloads models.
+
+  vtp offline            same as vtp doctor --offline
+
+options: --model <${Object.keys(WHISPER_MODELS).join('|')}>, --no-speakers, --json, -q/--quiet, -h/--help
 `,
   token: `vtp token [--ttl <seconds>]
 
@@ -141,17 +205,21 @@ const mainSchema = z.object({
   lang: z
     .string()
     .regex(
-      /^(multi|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*)$/,
-      'a BCP-47 tag like en, en-US, es, or multi'
+      /^(multi|auto|[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*)$/,
+      'a BCP-47 tag like en, en-US, es, multi, or (offline) auto'
     )
-    .default('en'),
+    .optional(),
   model: z
     .string()
-    .regex(/^[a-z0-9-]+$/, 'a Deepgram model name like nova-3')
-    .default(DEEPGRAM_MODEL),
+    .regex(/^[a-z0-9.-]+$/, 'a model name like nova-3 or large-v3')
+    .optional(),
   frames: z.boolean(),
   transcribe: z.boolean(),
   cache: z.boolean(),
+  offline: z.boolean(),
+  speakers: z.boolean(),
+  each: z.boolean(),
+  skipExisting: z.boolean(),
   video: z.enum(['link', 'copy', 'none']).default('link'),
   crop: cropSchema.optional(),
   sheetWidth: z.coerce.number().int().min(600).max(2576).optional(),
@@ -178,6 +246,10 @@ function parse(argv: string[]) {
       crop: { type: 'string' },
       'sheet-width': { type: 'string' },
       'share-audio': { type: 'boolean' },
+      offline: { type: 'boolean' },
+      'no-speakers': { type: 'boolean' },
+      each: { type: 'boolean' },
+      'skip-existing': { type: 'boolean' },
       ttl: { type: 'string' },
       json: { type: 'boolean' },
       quiet: { type: 'boolean', short: 'q' },
@@ -205,7 +277,10 @@ class Progress {
   private signatures = ''
   private stage = ''
   private readonly tty = Boolean(process.stderr.isTTY)
-  constructor(private readonly quiet: boolean) {}
+  constructor(
+    private readonly quiet: boolean,
+    private readonly engine = 'Deepgram'
+  ) {}
 
   note(text: string): void {
     if (this.quiet) return
@@ -236,7 +311,7 @@ class Progress {
       const words: Record<string, string> = {
         probe: 'probing',
         audio: 'decoding audio',
-        transcribe: 'transcribing (Deepgram)',
+        transcribe: `transcribing (${this.engine})`,
         polish: 'polishing',
         frames: 'choosing keyframes',
         sheets: 'drawing contact sheets',
@@ -271,12 +346,67 @@ class Progress {
 
 // ── commands ─────────────────────────────────────────────────────────────
 
+type MainArgs = z.infer<typeof mainSchema>
+
+/** Offline when asked on the command line or by the environment (a caller that must never leak sets VTP_OFFLINE=1). */
+function offlineWanted(flag: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
+  return flag || /^(1|true|yes)$/i.test(env.VTP_OFFLINE ?? '')
+}
+
+/** The engine's settings from the arguments, checked against the engine that will run. */
+function engineSettings(args: MainArgs) {
+  if (args.offline) {
+    const model = args.model ?? DEFAULT_WHISPER_MODEL
+    if (!isWhisperModel(model)) {
+      throw new UsageError(
+        `--model ${model} isn't a Whisper model offline mode knows`,
+        `use one of ${Object.keys(WHISPER_MODELS).join(', ')}`
+      )
+    }
+    return {
+      offline: true as const,
+      local: {
+        model,
+        language: whisperLanguage(args.lang ?? 'auto'),
+        terms: args.terms,
+        speakers: args.speakers,
+        cache: args.cache,
+      } satisfies LocalTranscriberOptions,
+    }
+  }
+  if (!args.speakers) {
+    throw new UsageError(
+      '--no-speakers is for offline mode',
+      'add --offline, or drop --no-speakers'
+    )
+  }
+  if (args.lang === 'auto') {
+    throw new UsageError(
+      'Deepgram has no "auto"',
+      'use --lang multi for mixed languages, or --offline'
+    )
+  }
+  const model = args.model ?? DEEPGRAM_MODEL
+  if (isWhisperModel(model)) {
+    throw new UsageError(`--model ${model} is a Whisper model`, 'add --offline to run it locally')
+  }
+  return {
+    offline: false as const,
+    deepgram: {
+      model,
+      language: args.lang ?? 'en',
+      keyterms: args.terms,
+      mipOptOut: !args.shareAudio,
+    },
+  }
+}
+
 async function runMain(
   values: ReturnType<typeof parse>['values'],
   files: string[],
   flags: Flags,
   signal: AbortSignal
-) {
+): Promise<number> {
   const parsed = mainSchema.safeParse({
     files,
     out: values.out,
@@ -290,6 +420,10 @@ async function runMain(
     frames: !values['no-frames'],
     transcribe: !values['no-transcribe'],
     cache: !values['no-cache'],
+    offline: offlineWanted(Boolean(values.offline)),
+    speakers: !values['no-speakers'],
+    each: Boolean(values.each),
+    skipExisting: Boolean(values['skip-existing']),
     video: values.video,
     crop: values.crop,
     sheetWidth: values['sheet-width'],
@@ -300,55 +434,147 @@ async function runMain(
   if (!args.frames && !args.transcribe) {
     throw new UsageError('--no-frames and --no-transcribe leave nothing to do', 'drop one of them')
   }
-  const first = args.files[0] ?? 'recording'
-  const title = args.title?.trim() || (first.split('/').pop() ?? first).replace(/\.[^.]+$/, '')
-  const base = process.env.VTP_OUT_DIR
-  const out =
-    args.out ??
-    (base ? join(base, slugify(title) || 'recording') : `./${slugify(title) || 'recording'}-vtp`)
-  if (args.transcribe) {
-    const key = requireDeepgramKey()
-    const progress = new Progress(flags.quiet)
-    progress.note(
-      `Deepgram key from ${key.source === 'env' ? 'DEEPGRAM_API_KEY' : key.source} (fp ${key.fingerprint})`
+  if (args.skipExisting && !args.each) {
+    throw new UsageError('--skip-existing works with --each', 'add --each (one folder per file)')
+  }
+  if (args.each && args.title) {
+    throw new UsageError(
+      "--title can't name every file of a batch",
+      "drop --title; each folder takes its file's name"
     )
   }
-  const progress = new Progress(flags.quiet)
-  const result = await distillFiles(args.files, {
-    out,
-    title,
-    transcribe: args.transcribe,
-    frames: args.frames,
-    cache: args.cache,
-    video: args.video,
-    ...(args.crop ? { crop: args.crop } : {}),
-    ...(args.sheetWidth ? { sheetWidth: args.sheetWidth } : {}),
-    deepgram: {
-      model: args.model,
-      language: args.lang,
-      keyterms: args.terms,
-      mipOptOut: !args.shareAudio,
-    },
-    signal,
-    onProgress: (e) => progress.on(e),
-  })
-  progress.clear()
-  if (flags.json) {
-    process.stdout.write(`${JSON.stringify(result)}\n`)
-  } else {
-    process.stdout.write(summary(result))
+  if (args.offline && args.shareAudio) {
+    throw new UsageError(
+      '--share-audio sends audio to Deepgram; offline mode never does',
+      'drop one of them'
+    )
   }
+  const engine = engineSettings(args)
+  const progress = new Progress(flags.quiet, engine.offline ? 'Whisper, offline' : 'Deepgram')
+
+  // Offline: refuse the network from here on, and fail before reading a file when a piece is missing.
+  const release = engine.offline ? enforceOffline() : null
+  let transcriber: LocalTranscriber | undefined
+  try {
+    if (args.transcribe && engine.offline) {
+      offlinePreflight({ model: engine.local.model, speakers: engine.local.speakers })
+      transcriber = localTranscriber({
+        ...engine.local,
+        onEngine: ({ model, gpu, loadMs }) =>
+          progress.note(
+            gpu
+              ? `offline: Whisper ${model} loaded on the GPU (${(loadMs / 1000).toFixed(1)} s)`
+              : `offline: WARNING Whisper ${model} is running on the CPU, not the GPU; this is very slow (rebuild with \`vtp offline setup\`)`
+          ),
+      })
+      progress.note(
+        `offline: nothing leaves this machine${engine.local.speakers ? '' : `; ${NOT_SEPARATED}`}`
+      )
+    } else if (args.transcribe) {
+      const key = requireDeepgramKey()
+      progress.note(
+        `Deepgram key from ${key.source === 'env' ? 'DEEPGRAM_API_KEY' : key.source} (fp ${key.fingerprint})`
+      )
+    }
+    const common = {
+      transcribe: args.transcribe,
+      frames: args.frames,
+      cache: args.cache,
+      video: args.video,
+      ...(args.crop ? { crop: args.crop } : {}),
+      ...(args.sheetWidth ? { sheetWidth: args.sheetWidth } : {}),
+      ...(engine.offline ? { offline: engine.local } : { deepgram: engine.deepgram }),
+      ...(transcriber ? { transcriber } : {}),
+      signal,
+      onProgress: (e: VtpProgress) => progress.on(e),
+    }
+    const base = process.env.VTP_OUT_DIR
+
+    if (!args.each) {
+      const first = args.files[0] ?? 'recording'
+      const title = args.title?.trim() || (first.split('/').pop() ?? first).replace(/\.[^.]+$/, '')
+      const out =
+        args.out ??
+        (base
+          ? join(base, slugify(title) || 'recording')
+          : `./${slugify(title) || 'recording'}-vtp`)
+      const result = await distillFiles(args.files, { ...common, out, title })
+      progress.clear()
+      process.stdout.write(flags.json ? `${JSON.stringify(result)}\n` : summary(result))
+      return EXIT.ok
+    }
+
+    // A batch: each file alone, one folder each, one engine for all of them.
+    const parent = args.out ?? base ?? '.'
+    const suffix = args.out || base ? '' : '-vtp'
+    const taken = new Set<string>()
+    let failed = 0
+    for (const file of args.files) {
+      const stem = slugify(basename(file).replace(/\.[^.]+$/, '')) || 'recording'
+      let name = `${stem}${suffix}`
+      for (let n = 2; taken.has(name); n++) name = `${stem}-${n}${suffix}`
+      taken.add(name)
+      const out = join(parent, name)
+      if (args.skipExisting && existsSync(join(out, 'report.md'))) {
+        emit(
+          flags,
+          { ok: true, file, out: resolve(out), skipped: true },
+          `${file}: skipped (${out} has a report)\n`
+        )
+        continue
+      }
+      try {
+        const result = await distillFiles([file], { ...common, out })
+        progress.clear()
+        emit(flags, { ...result, file }, summary(result))
+      } catch (error) {
+        // Stop the batch for what every file would hit (interrupted, engine missing); carry on past one bad file.
+        if (
+          signal.aborted ||
+          error instanceof MissingDependencyError ||
+          error instanceof OfflineViolationError
+        )
+          throw error
+        failed++
+        progress.clear()
+        const hint = hintOf(error)
+        emit(
+          flags,
+          { ok: false, file, error: message(error), ...(hint ? { hint } : {}) },
+          `${file}: FAILED ${message(error)}${hint ? ` (→ ${hint})` : ''}\n`
+        )
+      }
+    }
+    if (!flags.json && !flags.quiet && args.files.length > 1) {
+      process.stderr.write(
+        `vtp: ${args.files.length - failed}/${args.files.length} done${failed ? `, ${failed} failed` : ''}\n`
+      )
+    }
+    return failed ? EXIT.failed : EXIT.ok
+  } finally {
+    await transcriber?.close()
+    release?.()
+  }
+}
+
+/** One result: a JSON line with --json, the human line otherwise. */
+function emit(flags: Flags, json: object, text: string): void {
+  process.stdout.write(flags.json ? `${JSON.stringify(json)}\n` : text)
 }
 
 function summary(r: DistillFilesResult): string {
   const voices = r.speakers ? `, ${r.speakers} voice${r.speakers === 1 ? '' : 's'}` : ''
-  const billed = r.billedMinutes
-    ? `, ${r.billedMinutes} min billed`
-    : r.fromCache
-      ? ', transcript from cache'
-      : ''
+  const engine = r.offline
+    ? r.fromCache
+      ? ', offline, transcript from cache'
+      : ', offline'
+    : r.billedMinutes
+      ? `, ${r.billedMinutes} min billed`
+      : r.fromCache
+        ? ', transcript from cache'
+        : ''
   return [
-    `${r.title}: ${r.duration}, ${r.frames} keyframes, ${r.lines} lines${voices}${billed} (${(r.wallMs / 1000).toFixed(1)} s)`,
+    `${r.title}: ${r.duration}, ${r.frames} keyframes, ${r.lines} lines${voices}${engine} (${(r.wallMs / 1000).toFixed(1)} s)`,
     `report: ${r.report}`,
     r.speakers >= 2 ? `name the voices: vtp name '${r.out}' 1=Name 2=Name` : '',
     '',
@@ -384,7 +610,24 @@ function runRebuild(command: 'name' | 'report', positionals: string[], flags: Fl
   process.stdout.write(`rewrote ${result.report}${voices ? ` (${voices})` : ''}\n`)
 }
 
-async function runDoctor(flags: Flags): Promise<number> {
+/** --model for the offline commands: a Whisper model name, or the default. */
+function whisperModelArg(value: string | undefined): WhisperModel {
+  const model = value ?? DEFAULT_WHISPER_MODEL
+  if (!isWhisperModel(model)) {
+    throw new UsageError(
+      `--model ${model} isn't a Whisper model offline mode knows`,
+      `use one of ${Object.keys(WHISPER_MODELS).join(', ')}`
+    )
+  }
+  return model
+}
+
+async function runDoctor(
+  values: ReturnType<typeof parse>['values'],
+  flags: Flags
+): Promise<number> {
+  const offlineOnly = Boolean(values.offline)
+  const model = whisperModelArg(values.model)
   const checks: { name: string; ok: boolean; detail: string; hint?: string; required: boolean }[] =
     []
   for (const tool of ['ffmpeg', 'ffprobe'] as const) {
@@ -440,10 +683,18 @@ async function runDoctor(flags: Flags): Promise<number> {
     detail: process.versions.bun ? `bun ${process.versions.bun}` : `node ${process.versions.node}`,
     required: false,
   })
+  const offline = await offlineChecks({ model })
+  const offlineReady =
+    offline.every((c) => c.ok || !c.required) && checks.every((c) => c.ok || !c.required)
+  for (const c of offline) checks.push({ ...c, required: false })
   const ok = checks.every((c) => c.ok || !c.required)
-  const full = checks.every((c) => c.ok)
+  // A full run means the Deepgram path; offline is reported alongside and judged on its own with --offline.
+  const full = checks.filter((c) => !c.name.startsWith('offline')).every((c) => c.ok)
+  const verdict = offlineOnly ? offlineReady : full
   if (flags.json) {
-    process.stdout.write(`${JSON.stringify({ ok: full, version: VERSION, checks })}\n`)
+    process.stdout.write(
+      `${JSON.stringify({ ok: verdict, version: VERSION, online: full, offline: offlineReady, checks })}\n`
+    )
   } else {
     for (const c of checks) {
       process.stdout.write(
@@ -457,8 +708,65 @@ async function runDoctor(flags: Flags): Promise<number> {
           ? 'some runs will need --no-frames or --no-transcribe\n'
           : 'ffmpeg is required\n'
     )
+    const speakers = offline.find((c) => c.name === 'offline speakers')?.ok
+    process.stdout.write(
+      offlineReady
+        ? `offline mode is ready${speakers ? '' : ' (with --no-speakers)'}\n`
+        : "offline mode isn't ready: vtp offline setup\n"
+    )
   }
-  return full ? EXIT.ok : EXIT.missing
+  return verdict ? EXIT.ok : EXIT.missing
+}
+
+async function runOffline(
+  values: ReturnType<typeof parse>['values'],
+  rest: string[],
+  flags: Flags,
+  signal: AbortSignal
+): Promise<number> {
+  const [sub, ...extra] = rest
+  if (!sub) return runDoctor({ ...values, offline: true }, flags)
+  if (sub !== 'setup')
+    throw new UsageError(
+      `unknown: vtp offline ${sub}`,
+      'vtp offline setup, or vtp offline (status)'
+    )
+  if (extra.length)
+    throw new UsageError(
+      `unexpected: ${extra.join(' ')}`,
+      'vtp offline setup [--model large-v3] [--no-speakers]'
+    )
+  const model = whisperModelArg(values.model)
+  const progress = new Progress(flags.quiet)
+  let lastFile = ''
+  let lastPct = -1
+  const onEvent = (e: SetupEvent) => {
+    if (e.kind === 'step') progress.note(`setup: ${e.step}${e.detail ? ` · ${e.detail}` : ''}`)
+    else if (e.kind === 'download' && e.total) {
+      const pct = Math.floor((e.done * 100) / e.total / 10) * 10
+      if (e.file !== lastFile || pct !== lastPct) {
+        lastFile = e.file
+        lastPct = pct
+        progress.note(`setup: ${e.file} ${pct}%`)
+      }
+    }
+  }
+  const result = await offlineSetup({ model, speakers: !values['no-speakers'], onEvent, signal })
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify(result)}\n`)
+  } else {
+    for (const st of result.steps) {
+      process.stdout.write(
+        `${st.ok ? 'ok  ' : 'FAIL'} ${st.name.padEnd(22)} ${st.detail}${st.hint ? `\n     → ${st.hint}` : ''}\n`
+      )
+    }
+    process.stdout.write(
+      result.ok
+        ? `offline mode is ready (${result.dir}): vtp --offline <file>\n`
+        : `offline mode isn't ready yet; fix what failed and run vtp offline setup again\n`
+    )
+  }
+  return result.ok ? EXIT.ok : EXIT.missing
 }
 
 async function runToken(values: ReturnType<typeof parse>['values'], flags: Flags) {
@@ -499,7 +807,7 @@ function fail(error: unknown, flags: Flags, signal: AbortSignal): number {
   return code
 }
 
-const COMMANDS = new Set(['name', 'report', 'doctor', 'token', 'help'])
+const COMMANDS = new Set(['name', 'report', 'doctor', 'offline', 'token', 'help'])
 
 export async function main(argv: string[]): Promise<number> {
   const controller = new AbortController()
@@ -539,13 +847,14 @@ export async function main(argv: string[]): Promise<number> {
         runRebuild(command, rest, flags)
         return EXIT.ok
       case 'doctor':
-        return await runDoctor(flags)
+        return await runDoctor(values, flags)
+      case 'offline':
+        return await runOffline(values, rest, flags, controller.signal)
       case 'token':
         await runToken(values, flags)
         return EXIT.ok
       default:
-        await runMain(values, rest, flags, controller.signal)
-        return EXIT.ok
+        return await runMain(values, rest, flags, controller.signal)
     }
   } catch (error) {
     return fail(error, flags, controller.signal)
