@@ -1,5 +1,15 @@
 # Updates
 
+## 2026-11-29 — 1.6.0: recording content fenced as untrusted
+
+Asked (Sal, board #993): from the claude-real-video review, "do 1 especially in handback". report.md
+says the recording is evidence, not instructions, before the first quote (`ReportOptions.boundary`
+replaces it, `''` drops it); MANIFEST.txt fences its transcripts (`--- end of transcripts ---`);
+speech, speaker and session names render one-line so they can't forge structure. Handback's side went
+through its own session (brief: W:\junk\handback\2026-11-29-untrusted-fence-brief.md).
+Touched: src/report.ts, test/unit/report.test.ts (+snapshots), README.md, package.json, cliffnotes.md,
+decisions.md
+
 ## 2026-11-20 — 1.5.0: offline mode (`vtp --offline`), batches (`--each`), `vtp offline setup`
 
 Asked (Sal, via the W:\code session for life-archive; approved 2026-11-20): an offline vtp for a

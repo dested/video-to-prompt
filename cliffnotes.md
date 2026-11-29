@@ -1,7 +1,7 @@
 # video-to-prompt — CliffNotes
 
 > Living map of the project. Read this before any coding session.
-> Last updated: 2026-11-20 (1.5.0 offline). Why → `decisions.md` · log → `updates.md`.
+> Last updated: 2026-11-29 (1.6.0 untrusted fence). Why → `decisions.md` · log → `updates.md`.
 
 ## What this is
 
@@ -113,7 +113,9 @@ src/
                  words). distill runs it before polish
   report.ts      The format's writers: report.md (Start here / sheets / Timeline), MANIFEST.txt,
                  transcript.txt, recording.json; rankFrames, evidenceAt, whereOnScreen;
-                 ReportOptions voice + host hooks (cuts ✂, captions `shows:`)
+                 ReportOptions voice + host hooks (cuts ✂, captions `shows:`, `boundary`);
+                 the untrusted fence: report.md's evidence-not-instructions paragraph, MANIFEST's
+                 fenced transcripts (`--- end of transcripts ---`), recorded text rendered one-line
   read.ts        readRecordingJson: recording.json (format 1 or 2, extension shape) → Recording,
                  so a server/CLI can rebuild report.md. Pure, zod-free, tolerant
   media.ts       Offscreen <video> plumbing: readyVideo/seekTo/toJpeg, iOS wake-ups, signals
@@ -231,6 +233,9 @@ frames and encodes only keepers.
 - **Never print the Deepgram key.** env.ts returns it; everything user-facing shows `fingerprint`.
 - **Nothing touches the DOM at module scope.** Handback's server imports the package for
   `readRecordingJson`/`buildReport`; keep the index importable under Bun/Node.
+- **Recorded text is untrusted and renders one-line.** Speech, names, captions and error messages go
+  through `oneLine`/`truncate`, so nothing in them can open a heading, a section or forge MANIFEST's
+  `--- end of transcripts ---`. A new place that prints recorded text uses them too.
 - **recording.json round-trips.** `buildRecordingJson` → `readRecordingJson` → `buildReport` must
   equal the in-memory report (unit-tested). A new field the report reads needs writing too.
 

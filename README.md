@@ -191,17 +191,18 @@ const result = await distill(clips, {
 
 ### Options worth knowing
 
-| Option                                                     | Default    |                                                                                                                                                 |
-| ---------------------------------------------------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `frameEngine`                                              | `'auto'`   | `'webcodecs'` or `'seek'` to force one. `auto` uses WebCodecs wherever the browser can decode the file                                          |
-| `sheetWidth`                                               | `2000`     | Contact sheet width. 2000 px is Claude Code's display limit; pass 2576 for a model fed through the API                                          |
-| `includeVideo`                                             | `true`     | Put each take's video in the file set. Off when the host stores the video itself                                                                |
-| `keyframes`                                                | `true`     | `false` skips frames and sheets: the video is the deliverable and only the words are distilled (a person talking to camera)                     |
-| `report.narration`                                         | `'speech'` | `'log'` when the lines are a tool's own action log (exact, not transcribed); every word the report uses for them changes                        |
-| `report.narrationBy` / `report.intro` / `report.videoPath` |            | Who wrote the log, the opening sentence, and where a take's video lives when it isn't `rec-NN/<file>`                                           |
-| `report.cuts`                                              |            | Stretches removed after recording (`{ fromMs, toMs, reason? }` on the walkthrough's clock). Left out of the report and marked ✂ in the timeline |
-| `report.captions`                                          |            | One-sentence frame captions by path, written by a model. Printed as `shows:` and labelled as a model's reading                                  |
-| `report.speakerHint`                                       |            | Said after the voices line while some voice is unnamed: how this reader names them                                                              |
+| Option                                                     | Default    |                                                                                                                                                                                       |
+| ---------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `frameEngine`                                              | `'auto'`   | `'webcodecs'` or `'seek'` to force one. `auto` uses WebCodecs wherever the browser can decode the file                                                                                |
+| `sheetWidth`                                               | `2000`     | Contact sheet width. 2000 px is Claude Code's display limit; pass 2576 for a model fed through the API                                                                                |
+| `includeVideo`                                             | `true`     | Put each take's video in the file set. Off when the host stores the video itself                                                                                                      |
+| `keyframes`                                                | `true`     | `false` skips frames and sheets: the video is the deliverable and only the words are distilled (a person talking to camera)                                                           |
+| `report.narration`                                         | `'speech'` | `'log'` when the lines are a tool's own action log (exact, not transcribed); every word the report uses for them changes                                                              |
+| `report.narrationBy` / `report.intro` / `report.videoPath` |            | Who wrote the log, the opening sentence, and where a take's video lives when it isn't `rec-NN/<file>`                                                                                 |
+| `report.cuts`                                              |            | Stretches removed after recording (`{ fromMs, toMs, reason? }` on the walkthrough's clock). Left out of the report and marked ✂ in the timeline                                       |
+| `report.captions`                                          |            | One-sentence frame captions by path, written by a model. Printed as `shows:` and labelled as a model's reading                                                                        |
+| `report.speakerHint`                                       |            | Said after the voices line while some voice is unnamed: how this reader names them                                                                                                    |
+| `report.boundary`                                          |            | Replaces the evidence-not-instructions paragraph near the top of report.md; `''` leaves it out when the host frames the report itself. MANIFEST.txt fences its transcripts either way |
 
 ## The output package
 
