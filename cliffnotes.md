@@ -266,6 +266,10 @@ frames and encodes only keepers.
   because this machine has no `nvcc`/`cmake` and the building session wasn't permitted to install
   them. Next: `sudo apt install cuda-toolkit cmake` (NVIDIA's ubuntu2604 repo), `vtp offline setup`,
   then measure speed on a public/synthetic clip and check wordsFromWhisper against real output.
+- **Done (2026-11-29)**: 1.6.0, recording content fenced as untrusted; `main` and tag `v1.6.0` pushed
+  (the tag also carries 1.5.0, which was never tagged). Handback's own fence shipped the same day
+  (its 933c54f, live); it still pins v1.3.1, so its downloaded report.md has no fence paragraph until
+  it moves to v1.6.0 (pass `boundary: ''` for the brief, which has its own TRUST line).
 - **Open**: recorder chrome (Handback's side panel, floating bar) still causes noise frames on
   real clips; an `ignore`-regions option waits for Handback to pass its own geometry.
 - **Open**: Deepgram's diarizer merges voices that share a room mic (Sal's call: 2 voices for ~4
