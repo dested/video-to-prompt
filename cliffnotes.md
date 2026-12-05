@@ -294,6 +294,9 @@ frames and encodes only keepers.
   (the tag also carries 1.5.0, which was never tagged). Handback's own fence shipped the same day
   (its 933c54f, live); it still pins v1.3.1, so its downloaded report.md has no fence paragraph until
   it moves to v1.6.0 (pass `boundary: ''` for the brief, which has its own TRUST line).
+- **Done (2026-12-04)**: 1.7.0, two-channel audio (`--channels`) and recordings in pieces (`vtp warm`,
+  `--continuous`) for claude-talk's tray recorder; `main` and tag `v1.7.0` (release commit 61990dd)
+  pushed. Consumers pin `github:dested/video-to-prompt#v1.7.0`.
 - **Done (2026-12-04)**: 1.7.0, `--channels`, `vtp warm`, `--continuous` for claude-talk. E2E media
   and outputs in `W:\junk\video-to-prompt\2026-12-04-channels\` (flite voices, 4 × 1-min NVENC
   pieces): warmed join 0.5-0.7 s, cold 12.4 s. Not yet seen on a real meeting (real bleed, real

@@ -1,5 +1,12 @@
 # Updates
 
+## 2026-12-04 — release 1.7.0 (tag `v1.7.0`)
+
+Asked (the claude-talk session via `repo do`, Sal's OK): cut 1.7.0 like 1.6.0. Typecheck green, tests
+144 pass / 1 skip (real-model diarizer, gated on local models) / 0 fail; release commit 61990dd off
+main (fe3270e) with `dist/` force-added, annotated tag `v1.7.0`; main unchanged. Pushed by claude-talk.
+Touched: cliffnotes.md, updates.md
+
 ## 2026-12-04 — 1.7.0: two-channel audio (`--channels`), pieces (`vtp warm`, `--continuous`)
 
 Asked (the claude-talk session via `repo do`, for Sal's tray recorder): stereo mic/call audio with
