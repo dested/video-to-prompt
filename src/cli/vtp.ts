@@ -3,11 +3,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
+import { parseChannels } from '../channels.js'
 import { DEEPGRAM_MODEL, mintDeepgramToken } from '../deepgram.js'
 import { mmss } from '../format.js'
 import { cacheDir } from '../node/cache.js'
 import { canvasReady } from '../node/canvas.js'
+import { distillContinuous, pieceStem } from '../node/continuous.js'
 import {
+  channelsOfflineError,
   distillFiles,
   parseSpeakerNames,
   rebuildFolder,
@@ -33,6 +36,7 @@ import {
 } from '../node/offline/catalog.js'
 import { enforceOffline } from '../node/offline/guard.js'
 import { offlineSetup, type SetupEvent } from '../node/offline/setup.js'
+import { warmPiece } from '../node/pieces.js'
 import { offlineChecks, offlinePreflight } from '../node/offline/status.js'
 import {
   localTranscriber,
@@ -72,6 +76,9 @@ const HELP: Record<string, string> = {
 usage:
   vtp <file...> [options]          distill one recording, or several takes on one clock
   vtp <file...> --each [options]   distill each file on its own (a batch; one folder per file)
+  vtp <piece...> --continuous      pieces of one recording, laid end to end as one take
+  vtp warm <piece> [options]       do a piece's work now (transcript, keyframes) for a later
+                                   --continuous run; writes no folder
   vtp name <folder> N=Name...      name the voices (1=Sal 2=Steven; rec-02:1=Sal for one part)
   vtp report <folder>              rewrite report.md, MANIFEST and transcripts from recording.json
   vtp doctor [--offline]           check ffmpeg, @napi-rs/canvas, the Deepgram key, offline mode
@@ -92,6 +99,15 @@ options:
                          (${Object.keys(WHISPER_MODELS).join(', ')}; default ${DEFAULT_WHISPER_MODEL})
       --offline          nothing leaves this machine: Whisper on the local GPU, see below
       --no-speakers      offline: don't tell voices apart (skips the local diarizer)
+      --channels <spec>  what each audio channel holds, left first: a name (one known voice)
+                         or * (anyone: voices told apart), e.g. "Sal,*" for mic left, call
+                         right. Words a named channel's mic caught from another channel
+                         (bleed) are dropped. Deepgram only; the file must have exactly
+                         that many channels
+      --continuous       the files are consecutive pieces of one recording (in the order
+                         given): one take, one clock, one cast of voices. Pieces warmed
+                         with \`vtp warm\` cost nothing again. --video copy joins the video
+                         (stream copy); otherwise the report points at the pieces
       --no-frames        words only: no keyframes or contact sheets (transcript-only)
       --no-transcribe    frames only: no transcription at all
       --no-cache         transcribe again even when this file was heard before (bills again)
@@ -126,7 +142,30 @@ examples:
   vtp part1.webm part2.webm -o ./bug-report
   vtp memo.m4a --no-frames
   vtp name ./call-vtp 1=Sal 2=Steven
+  vtp meeting.mka --channels "Sal,*" --json
+  vtp warm standup.p001.mkv --channels "Sal,*" --json      (as each piece closes)
+  vtp standup.p0*.mkv --continuous --channels "Sal,*" -t "Standup" -o ./standup --json
   vtp --offline --each ~/videos/*.mp4 -o ./archive --skip-existing --json
+`,
+  warm: `vtp warm <piece> [options]
+
+Do every bit of one piece's work now (transcription, keyframes, a voiceprint
+of each voice) and keep it in the piece cache, so a later
+\`vtp <pieces...> --continuous\` run over the same file with the same options
+costs ~nothing for it: no Deepgram call, no decoding. Writes no folder.
+Idempotent: a warmed piece answers at once with "already": true.
+
+Takes the main command's options and ignores the ones that only shape the
+folder (-o, -t, --video, --sheet-width, --continuous), so a recorder can pass
+the final run's options unchanged. What must match the final run: --channels,
+--terms, --lang, --model, --offline, --no-speakers, --no-frames,
+--no-transcribe, --crop, --share-audio.
+
+prints (--json): {"ok":true,"piece","key","already","durationMs","lines",
+"frames","speakers","billedMinutes","prints","wallMs"}; errors as every
+command: {"ok":false,"error","hint","exitCode"}.
+
+example: vtp warm ./rec/standup.p003.mkv --channels "Sal,*" --terms "LUCY" --json
 `,
   name: `vtp name <folder> N=Name...
 
@@ -224,6 +263,21 @@ const mainSchema = z.object({
   crop: cropSchema.optional(),
   sheetWidth: z.coerce.number().int().min(600).max(2576).optional(),
   shareAudio: z.boolean(),
+  channels: z
+    .string()
+    .transform((spec, ctx) => {
+      try {
+        return parseChannels(spec)
+      } catch (error) {
+        ctx.addIssue({
+          code: 'custom',
+          message: error instanceof Error ? error.message : String(error),
+        })
+        return z.NEVER
+      }
+    })
+    .optional(),
+  continuous: z.boolean(),
 })
 
 type Flags = { json: boolean; quiet: boolean }
@@ -250,6 +304,8 @@ function parse(argv: string[]) {
       'no-speakers': { type: 'boolean' },
       each: { type: 'boolean' },
       'skip-existing': { type: 'boolean' },
+      channels: { type: 'string' },
+      continuous: { type: 'boolean' },
       ttl: { type: 'string' },
       json: { type: 'boolean' },
       quiet: { type: 'boolean', short: 'q' },
@@ -296,6 +352,12 @@ class Progress {
         ? `${p.width}×${p.height}${p.hasAudio ? ' with audio' : ', no audio'}`
         : 'audio only'
       this.note(`${event.path.split('/').pop()} · ${mmss(p.durationMs)} · ${what}`)
+      return
+    }
+    if (event.kind === 'piece') {
+      this.note(
+        `piece ${event.part}/${event.of} ${event.warm ? 'from the piece cache' : 'done now'} · ${event.path.split('/').pop()}`
+      )
       return
     }
     if (event.kind === 'signatures') {
@@ -405,8 +467,10 @@ async function runMain(
   values: ReturnType<typeof parse>['values'],
   files: string[],
   flags: Flags,
-  signal: AbortSignal
+  signal: AbortSignal,
+  mode: 'main' | 'warm' = 'main'
 ): Promise<number> {
+  const warm = mode === 'warm'
   const parsed = mainSchema.safeParse({
     files,
     out: values.out,
@@ -428,16 +492,31 @@ async function runMain(
     crop: values.crop,
     sheetWidth: values['sheet-width'],
     shareAudio: Boolean(values['share-audio']),
+    channels: values.channels,
+    continuous: Boolean(values.continuous),
   })
   if (!parsed.success) throw zodUsage(parsed.error)
   const args = parsed.data
+  if (warm && args.files.length !== 1) {
+    throw new UsageError(
+      'vtp warm takes one piece',
+      'vtp warm <piece> [options] (one call per piece)'
+    )
+  }
+  if (!warm && args.continuous && args.each) {
+    throw new UsageError(
+      '--continuous joins the files into one recording; --each keeps them apart',
+      'drop one of them'
+    )
+  }
+  if (args.channels && args.offline && args.transcribe) throw channelsOfflineError()
   if (!args.frames && !args.transcribe) {
     throw new UsageError('--no-frames and --no-transcribe leave nothing to do', 'drop one of them')
   }
-  if (args.skipExisting && !args.each) {
+  if (!warm && args.skipExisting && !args.each) {
     throw new UsageError('--skip-existing works with --each', 'add --each (one folder per file)')
   }
-  if (args.each && args.title) {
+  if (!warm && args.each && args.title) {
     throw new UsageError(
       "--title can't name every file of a batch",
       "drop --title; each folder takes its file's name"
@@ -485,20 +564,38 @@ async function runMain(
       ...(args.sheetWidth ? { sheetWidth: args.sheetWidth } : {}),
       ...(engine.offline ? { offline: engine.local } : { deepgram: engine.deepgram }),
       ...(transcriber ? { transcriber } : {}),
+      ...(args.channels ? { channels: args.channels } : {}),
       signal,
       onProgress: (e: VtpProgress) => progress.on(e),
     }
     const base = process.env.VTP_OUT_DIR
 
+    if (warm) {
+      const result = await warmPiece(args.files[0] ?? '', common)
+      progress.clear()
+      process.stdout.write(
+        flags.json
+          ? `${JSON.stringify(result)}\n`
+          : `${result.piece}: ${result.already ? 'already warm' : `warm (${(result.wallMs / 1000).toFixed(1)} s)`}, ${mmss(result.durationMs)}, ${result.lines} lines, ${result.frames} keyframes${result.billedMinutes ? `, ${result.billedMinutes} min billed` : ''}\n`
+      )
+      return EXIT.ok
+    }
+
     if (!args.each) {
       const first = args.files[0] ?? 'recording'
-      const title = args.title?.trim() || (first.split('/').pop() ?? first).replace(/\.[^.]+$/, '')
+      const title =
+        args.title?.trim() ||
+        (args.continuous
+          ? pieceStem(first)
+          : (first.split('/').pop() ?? first).replace(/\.[^.]+$/, ''))
       const out =
         args.out ??
         (base
           ? join(base, slugify(title) || 'recording')
           : `./${slugify(title) || 'recording'}-vtp`)
-      const result = await distillFiles(args.files, { ...common, out, title })
+      const result = args.continuous
+        ? await distillContinuous(args.files, { ...common, out, title })
+        : await distillFiles(args.files, { ...common, out, title })
       progress.clear()
       process.stdout.write(flags.json ? `${JSON.stringify(result)}\n` : summary(result))
       return EXIT.ok
@@ -807,7 +904,7 @@ function fail(error: unknown, flags: Flags, signal: AbortSignal): number {
   return code
 }
 
-const COMMANDS = new Set(['name', 'report', 'doctor', 'offline', 'token', 'help'])
+const COMMANDS = new Set(['name', 'report', 'doctor', 'offline', 'token', 'warm', 'help'])
 
 export async function main(argv: string[]): Promise<number> {
   const controller = new AbortController()
@@ -853,6 +950,8 @@ export async function main(argv: string[]): Promise<number> {
       case 'token':
         await runToken(values, flags)
         return EXIT.ok
+      case 'warm':
+        return await runMain(values, rest, flags, controller.signal, 'warm')
       default:
         return await runMain(values, rest, flags, controller.signal)
     }

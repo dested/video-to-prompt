@@ -1,6 +1,7 @@
 import { JPEG_QUALITY, keeperRegion } from '../keeper.js'
 import type { Pick } from '../select.js'
 import { drawSheet, GRID_QUALITY, sheetBatches, sheetLayout, type SheetTile } from '../sheet.js'
+import { SIG_COLS, sigRows, signatureFromRgba, type Signature } from '../signature.js'
 import type { GridFrame, GridOptions } from '../grids.js'
 import { blobOf } from './bytes.js'
 import { MissingDependencyError } from './errors.js'
@@ -95,4 +96,17 @@ export async function makeGridsNode(frames: GridFrame[], opts: GridOptions = {})
     sheets.push(blobOf(jpeg, 'image/jpeg'))
   }
   return sheets
+}
+
+/** A keyframe JPEG read back to the Selector's luma grid, to compare two keyframes cut from different files (1.7+). */
+export async function jpegSignature(jpeg: Uint8Array): Promise<Signature> {
+  const cv = await loadCanvas()
+  const image = await cv.loadImage(jpeg)
+  const rows = sigRows(image.width, image.height)
+  const canvas = cv.createCanvas(SIG_COLS, rows)
+  const ctx = canvas.getContext('2d')
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(image, 0, 0, SIG_COLS, rows)
+  return signatureFromRgba(ctx.getImageData(0, 0, SIG_COLS, rows).data, SIG_COLS, rows)
 }

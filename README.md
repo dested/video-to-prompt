@@ -52,6 +52,53 @@ Every error says what to do next. `vtp <command> --help` covers each command.
 - **Speed**: the picture is read while the words are transcribed. A 37-minute 1080p call takes
   about a minute and a half.
 
+### Two-channel audio: `--channels`
+
+```sh
+vtp meeting.mka --channels "Sal,*" --json                # left = Sal's mic, right = the call
+```
+
+For a recorder that keeps the local mic and the system audio apart (stereo: left mic, right
+call). One entry per channel, left first: a **name** means one known voice (every word on that
+channel is theirs, so the report always calls them by name), `*` means anyone (the diarizer
+numbers the voices, and `vtp name` still names them). One Deepgram request with
+`multichannel=true` plus diarization, cached like any other. Named voices come first (Sal is S1),
+then the diarized ones by talk time.
+
+- **Bleed**: a mic without headphones hears the call. A run of words on a named channel that
+  another channel said within about a second is dropped from the named channel (so is a lone
+  echoed word standing apart, and a word or two the engine heard differently beside such a run,
+  said while the other channel was talking). Sal's own "yeah" over someone else stays.
+- **Silence**: a channel with nothing on it adds no voice. Each channel's lines are also checked
+  against that channel's own sound, so an engine can't invent a speaker on a muted mic.
+- The file must have exactly as many channels as the spec names; otherwise exit 2 with the count.
+  Offline mode refuses `--channels` (exit 1): it transcribes the mix.
+
+### Recordings that arrive in pieces: `vtp warm`, `--continuous`
+
+```sh
+vtp warm rec/standup.p001.mkv --channels "Sal,*" --json  # as each piece closes, one at a time
+vtp rec/standup.p0*.mkv --continuous --channels "Sal,*" -t Standup -o ./standup --json
+```
+
+A recorder that writes one recording as consecutive pieces (`<slug>.p001.mkv`, `.p002.mkv`, …,
+timestamps restarting in each) calls `vtp warm <piece>` as each piece closes, with the final run's
+options. Warm does everything the piece needs (transcript, keyframes, a WeSpeaker voiceprint of
+each diarized voice) and keeps it in `$VTP_CACHE_DIR/pieces`, keyed by a fast fingerprint of the
+file (size plus a megabyte from its start, middle and end) and every setting that changes the
+result. It writes no folder, is idempotent, and prints
+`{"ok","piece","key","already","durationMs","lines","frames","speakers","billedMinutes","prints","wallMs"}`.
+
+`--continuous` lays the pieces end to end in the order given as **one take**: one clock, one
+transcript, one set of keyframes, one contact-sheet run, one cast of voices. A warmed piece costs
+nothing again (no Deepgram call, no decoding): four warmed one-minute pieces join in about half a
+second, against 12 s cold. Keyframes are chosen per piece; a piece's opening frame that shows what
+the previous piece ended on is dropped, and a line cut by a boundary is joined again. Named voices
+are the same person in every piece; diarized voices (numbered per piece by Deepgram) are matched
+across pieces by voiceprint, which needs the WeSpeaker model from `vtp offline setup` (without it
+they stay apart and the report says so). `--video copy` joins the pieces into one
+`rec-01/walkthrough.<ext>` by stream copy; otherwise the report points at the pieces.
+
 ### Offline mode
 
 ```sh

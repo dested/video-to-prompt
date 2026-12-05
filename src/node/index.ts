@@ -10,7 +10,10 @@
  */
 
 export {
+  channelsOfflineError,
+  deepgramRequest,
   distillFiles,
+  fileDeepgramTranscriber,
   parseSpeakerNames,
   rebuildFolder,
   vtpReportOptions,
@@ -33,6 +36,8 @@ export {
   type NodePlatformOptions,
 } from './platform.js'
 export {
+  concatMedia,
+  decodeAudioChannels,
   decodeAudioFile,
   encodeFlac,
   ffmpegVersion,
@@ -49,7 +54,32 @@ export {
   type NodeExtracted,
   type Replayed,
 } from './frames.js'
-export { canvasReady, makeGridsNode, NodeKeeper, type RgbaFrame } from './canvas.js'
+export { canvasReady, jpegSignature, makeGridsNode, NodeKeeper, type RgbaFrame } from './canvas.js'
+/** Recordings that arrive in pieces (1.7+): warm each piece as it closes, join them at the end. */
+export {
+  distillContinuous,
+  linkVoices,
+  mergePieces,
+  pieceStem,
+  type LinkedVoices,
+  type Merged,
+  type MergeInput,
+  type PieceSummary,
+  type VoiceRef,
+} from './continuous.js'
+export {
+  PIECE_FORMAT,
+  pieceSettings,
+  piecesDir,
+  processPiece,
+  quickHash,
+  warmPiece,
+  type Piece,
+  type PieceOptions,
+  type PieceRecord,
+  type PieceVoice,
+  type WarmResult,
+} from './pieces.js'
 export {
   fingerprint,
   findDeepgramKey,

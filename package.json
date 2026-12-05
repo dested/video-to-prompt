@@ -1,6 +1,6 @@
 {
   "name": "@dested/video-to-prompt",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Turn any recording (a call, a narrated screen recording, a voice memo) into an agent-ready prompt package: speaker-labelled transcript (Deepgram, or offline: Whisper on your own GPU), the keyframes that matter, contact sheets with changes outlined, and a markdown report built for a model to read. Browser library + Node entry + the vtp CLI.",
   "type": "module",
   "license": "MIT",

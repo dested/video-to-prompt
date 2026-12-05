@@ -26,6 +26,15 @@ export {
   type Transcriber,
 } from './distill.js'
 export {
+  channelsSpec,
+  dropBleed,
+  mixDown,
+  parseChannels,
+  type ChannelRole,
+  type TimedWord,
+} from './channels.js'
+export {
+  channelsLabel,
   cleanKeyterms,
   DEEPGRAM_GRANT_URL,
   DEEPGRAM_LISTEN_URL,
@@ -37,7 +46,10 @@ export {
   linesFromWords,
   matchKeytermCase,
   parseDeepgram,
+  transcriptFromChannels,
   transcriptFromDeepgram,
+  type ChannelTranscript,
+  type ChannelVoice,
   type DeepgramHeard,
   type DeepgramOptions,
   type DeepgramResponse,
@@ -102,7 +114,13 @@ export {
   type Slot,
 } from './select.js'
 export { makeGrids, SHEET_WIDTH, type GridFrame, type GridOptions } from './grids.js'
-export { decodeMono, encodeWav, SAMPLE_RATE, type DecodeOptions } from './audio.js'
+export {
+  decodeMono,
+  encodeWav,
+  encodeWavChannels,
+  SAMPLE_RATE,
+  type DecodeOptions,
+} from './audio.js'
 export { dropUnheard, type TimedLine } from './unheard.js'
 export { abortable, CancelledError, isCancelled, throwIfAborted } from './cancel.js'
 export { containerFor, contentTypeFor, type ClipContainer } from './container.js'

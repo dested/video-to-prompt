@@ -4,7 +4,9 @@ import { basename, extname } from 'node:path'
 import type { MediaPlatform } from '../distill.js'
 import type { FrameBox } from '../types.js'
 import { makeGridsNode } from './canvas.js'
+import { UsageError } from './errors.js'
 import {
+  decodeAudioChannels,
   decodeAudioFile,
   probeFile,
   readSignatures,
@@ -48,6 +50,7 @@ const MIME: Record<string, string> = {
   '.m4v': 'video/mp4',
   '.mov': 'video/quicktime',
   '.mkv': 'video/x-matroska',
+  '.mka': 'audio/x-matroska',
   '.webm': 'video/webm',
   '.avi': 'video/x-msvideo',
   '.m4a': 'audio/mp4',
@@ -116,6 +119,17 @@ export function nodePlatform(opts: NodePlatformOptions = {}): MediaPlatform<Node
       const probe = await (of(clip).probe ?? probeFile(clip.path, signal))
       if (!probe.hasAudio) return null
       return decodeAudioFile(clip.path, probe.durationMs, signal ?? opts.signal)
+    },
+    decodeChannels: async (clip, count, signal) => {
+      const probe = await (of(clip).probe ?? probeFile(clip.path, signal))
+      if (!probe.hasAudio) return null
+      if (probe.audioChannels !== count) {
+        throw new UsageError(
+          `${basename(clip.path)} has ${probe.audioChannels} audio channel${probe.audioChannels === 1 ? '' : 's'}, and --channels names ${count}`,
+          `give one entry per channel (a stereo file: --channels "Sal,*", left first), or drop --channels`
+        )
+      }
+      return decodeAudioChannels(clip.path, probe.durationMs, count, signal ?? opts.signal)
     },
     extractFrames: async (clip, durationMs, extract) => {
       const s = of(clip)

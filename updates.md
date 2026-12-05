@@ -1,5 +1,24 @@
 # Updates
 
+## 2026-12-04 — 1.7.0: two-channel audio (`--channels`), pieces (`vtp warm`, `--continuous`)
+
+Asked (the claude-talk session via `repo do`, for Sal's tray recorder): stereo mic/call audio with
+Sal always named, and hour-long recordings in 3-minute pieces processed while recording so the
+report is ready seconds after Stop. `--channels "Sal,*"` (multichannel Deepgram, bleed dropped,
+silent channels add nothing; offline refuses it, exit 1). `vtp warm <piece>` caches a piece's
+transcript, keyframes and WeSpeaker voiceprints; `--continuous` joins pieces as one take (voices
+linked across pieces by voiceprint, repeated boundary frames dropped, cut lines rejoined,
+`--video copy` stream-joins the video). E2E on flite voices, 4 × 1-min NVENC+FLAC pieces: warmed
+final run 0.5-0.7 s vs 12.4 s cold, same transcript; bleed gone from Sal; S2/S3 consistent across
+pieces. Also: `.mkv`/`.mka` sources are filed as `walkthrough.mkv`/`.mka` (were `.mp4`/`.m4a`),
+the Deepgram label names the speech model when a response lists helper models first.
+Media and outputs: W:\junk\video-to-prompt\2026-12-04-channels\.
+Touched: src/channels.ts (new), src/deepgram.ts, src/distill.ts, src/audio.ts, src/container.ts,
+src/index.ts, src/node/pieces.ts (new), src/node/continuous.ts (new), src/node/distill.ts,
+src/node/ffmpeg.ts, src/node/platform.ts, src/node/canvas.ts, src/node/index.ts,
+src/node/offline/diarize-core.ts, src/cli/vtp.ts, test/unit/channels.test.ts,
+test/node/pieces.test.ts, README.md, package.json, cliffnotes.md, decisions.md
+
 ## 2026-11-29 — 1.6.0: recording content fenced as untrusted
 
 Asked (Sal, board #993): from the claude-real-video review, "do 1 especially in handback". report.md

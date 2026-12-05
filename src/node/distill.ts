@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { basename, dirname, extname, join, resolve } from 'node:path'
+import type { ChannelRole } from '../channels.js'
 import {
   deepgramParams,
   deepgramTranscriber,
@@ -88,6 +89,12 @@ export interface DistillFilesOptions {
   /** Keyframes and contact sheets. Default true. */
   frames?: boolean
   deepgram?: DeepgramOptions & { apiKey?: string }
+  /**
+   * What each audio channel holds (1.7+, Deepgram only): `parseChannels("Sal,*")`
+   * for a recorder that puts the local mic on the left and the call on the
+   * right. Every file must have exactly that many channels.
+   */
+  channels?: ChannelRole[]
   /** Reuse a transcript already paid for. Default true. */
   cache?: boolean
   /** How the source video joins the folder. Default `link` (a symlink at rec-NN/walkthrough.ext). */
@@ -100,7 +107,11 @@ export interface DistillFilesOptions {
   signal?: AbortSignal
 }
 
-export type VtpProgress = { kind: 'stage'; stage: StageProgress } | NodeActivity
+export type VtpProgress =
+  | { kind: 'stage'; stage: StageProgress }
+  | NodeActivity
+  /** A piece of a continuous recording is ready (1.7+): `warm` when its work came from the piece cache. */
+  | { kind: 'piece'; path: string; part: number; of: number; warm: boolean }
 
 export interface TakeSummary {
   part: number
@@ -148,7 +159,7 @@ function isOurs(dir: string): boolean {
   return existsSync(join(dir, 'MANIFEST.txt')) && existsSync(join(dir, 'report.md'))
 }
 
-function prepareOut(out: string): void {
+export function prepareOut(out: string): void {
   if (existsSync(out)) {
     if (!statSync(out).isDirectory())
       throw new UsageError(`--out ${out} is a file`, 'pass a folder path')
@@ -169,7 +180,7 @@ function prepareOut(out: string): void {
   mkdirSync(out, { recursive: true })
 }
 
-async function writeOutput(out: string, result: DistillOutput): Promise<void> {
+export async function writeOutput(out: string, result: DistillOutput): Promise<void> {
   for (const file of result.files) {
     const path = join(out, ...file.path.split('/'))
     mkdirSync(dirname(path), { recursive: true })
@@ -177,7 +188,7 @@ async function writeOutput(out: string, result: DistillOutput): Promise<void> {
   }
 }
 
-function placeVideo(source: string, dest: string, mode: VideoMode): void {
+export function placeVideo(source: string, dest: string, mode: VideoMode): void {
   if (mode === 'none') return
   mkdirSync(dirname(dest), { recursive: true })
   if (existsSync(dest) || isLink(dest)) unlinkSync(dest)
@@ -238,9 +249,53 @@ export function vtpReportOptions(
     speakerHint:
       'Name them with `vtp name <this folder> 1=Name 2=Name`: it rewrites this report, the transcripts and recording.json without transcribing again.',
     ...(videoMode === 'none'
-      ? { videoPath: (part: number) => sources[part - 1] ?? `${recDirName(part)}/(not copied)` }
+      ? { videoPath: (part: number) => sources[part - 1] || `${recDirName(part)}/(not copied)` }
       : {}),
   }
+}
+
+/** Offline mode has no two-channel transcriber yet: said once, the same everywhere. */
+export function channelsOfflineError(): VtpError {
+  return new VtpError(
+    '--channels works with Deepgram only; offline mode transcribes the mix',
+    'drop --offline to keep the channels apart, or drop --channels to transcribe offline'
+  )
+}
+
+/** The request a Deepgram answer is cached under: the query string, multichannel included. */
+export function deepgramRequest(opts: Pick<DistillFilesOptions, 'deepgram' | 'channels'>): string {
+  return deepgramParams({ ...opts.deepgram, multichannel: Boolean(opts.channels) }).toString()
+}
+
+/**
+ * Deepgram for files on disk: FLAC on the wire, answers cached by content hash
+ * and request, the channels kept apart when `channels` says what they hold.
+ */
+export function fileDeepgramTranscriber(
+  opts: Pick<DistillFilesOptions, 'deepgram' | 'channels' | 'cache' | 'signal'>,
+  onHeard?: (heard: DeepgramHeard, clipIndex: number) => void
+): Transcriber {
+  const apiKey = opts.deepgram?.apiKey ?? requireDeepgramKey().key
+  const request = deepgramRequest(opts)
+  const useCache = opts.cache ?? true
+  return deepgramTranscriber({
+    ...opts.deepgram,
+    apiKey,
+    ...(opts.channels ? { channels: opts.channels } : {}),
+    encode: async (audio, _rate, channels) => ({
+      body: new Blob([new Uint8Array(await encodeFlac(audio, opts.signal, channels))], {
+        type: 'audio/flac',
+      }),
+      contentType: 'audio/flac',
+    }),
+    cached: async (hash) => (useCache && hash ? readCached(transcriptKey(hash, request)) : null),
+    onResponse: (raw, hash) => {
+      if (hash) writeCached(transcriptKey(hash, request), raw)
+    },
+    onHeard: (h, clip) => {
+      if (clip) onHeard?.(h, clip.index)
+    },
+  })
 }
 
 /** Recordings in, the folder out. */
@@ -266,6 +321,7 @@ export async function distillFiles(
   const title = opts.title?.trim() || basename(paths[0] ?? 'recording', extname(paths[0] ?? ''))
 
   const offline = Boolean(opts.offline)
+  if (offline && opts.channels && transcribe) throw channelsOfflineError()
   // Offline with no transcriber handed in: one of our own, stopped when this call ends.
   const own: LocalTranscriber | undefined =
     transcribe && offline && !opts.transcriber
@@ -315,26 +371,7 @@ async function distillWithin(
   if (transcribe && given) {
     transcriber = given
   } else if (transcribe && !offline) {
-    const apiKey = opts.deepgram?.apiKey ?? requireDeepgramKey().key
-    const request = deepgramParams(opts.deepgram).toString()
-    const useCache = opts.cache ?? true
-    transcriber = deepgramTranscriber({
-      ...opts.deepgram,
-      apiKey,
-      encode: async (audio) => ({
-        body: new Blob([new Uint8Array(await encodeFlac(audio, opts.signal))], {
-          type: 'audio/flac',
-        }),
-        contentType: 'audio/flac',
-      }),
-      cached: async (hash) => (useCache && hash ? readCached(transcriptKey(hash, request)) : null),
-      onResponse: (raw, hash) => {
-        if (hash) writeCached(transcriptKey(hash, request), raw)
-      },
-      onHeard: (h, clip) => {
-        if (clip) heard.set(clip.index, h)
-      },
-    })
+    transcriber = fileDeepgramTranscriber(opts, (h, index) => heard.set(index, h))
   }
   const heardOf = (index: number): TakeHeard | undefined => {
     const h = heard.get(index)

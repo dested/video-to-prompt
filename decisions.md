@@ -329,3 +329,38 @@ itself passes `boundary: ''`; MANIFEST keeps its fence regardless, since it's re
 **Rejected:** a header in transcript.txt (it is "the words alone" and tools read it line by line),
 refusing any command a recording names (Sal's own narrated recordings legitimately ask for work).
 
+
+## 2026-12-04 — Two-channel audio: named channels, multichannel Deepgram, bleed dropped by word match
+
+**Why:** claude-talk records stereo (left = Sal's mic, right = the call) and Sal must always come
+out as "Sal". `--channels "Sal,*"`: a name is one known voice, `*` is diarized. One Deepgram request
+(`multichannel=true` + `diarize_model=latest`, checked live 2026-12-04); lines are built per
+channel and merged by time, so crosstalk never shreds a line. Bleed (an open mic hearing the call)
+is dropped from named channels by word match: the same word on another channel within 1 s; runs of
+2+, lone echoes standing apart, and 1-2 differently-heard words beside a run while the other
+channel spoke. Each channel's lines go through dropUnheard against that channel's own sound, so a
+muted mic can't grow a voice. Voice ids: named channels first (Sal is S1 whenever he spoke), then
+diarized voices by talk time; a deliberate exception to "S1 spoke the most".
+**Rejected:** audio cross-correlation for bleed (needs both channels' PCM and a delay search; the
+word match is exact enough on real output), two requests (one per channel: double the latency,
+and the diarizer would see half the call), offline per-channel transcription (refused with exit 1
+for now: the offline engine has no channel path yet and Sal's flow is online).
+
+## 2026-12-04 — Pieces: a per-piece cache, joined at the end; voices linked by WeSpeaker voiceprints
+
+**Why:** "the report must be ready seconds after Stop, even for an hour". So all per-piece work
+(transcript, keyframes, voiceprints) runs as each piece closes (`vtp warm`) and lands in
+`cache/pieces/<key>/` as the format's own recording.json + frames + piece.json; `--continuous`
+only offsets times, renumbers frames, links voices and draws sheets (4 warmed minutes: ~0.5 s;
+cold 12 s). Keyed by size + 1 MB from start/middle/end (hashing an hour of video at Stop would cost
+seconds) plus every setting and the package version. Keyframes are chosen per piece, and a piece's
+opening frame is dropped when its luma signature shows no major change from the previous piece's
+last frame. Deepgram numbers voices per request, so each diarized voice gets a WeSpeaker embedding
+(the offline diarizer's model, in-process, ~60 ms) and pieces are linked greedily, best pair first,
+one pair per voice per piece, cosine ≥ 0.5 (0.35 under 4 s of talk). Without the model, voices
+stay apart per piece and the label says so.
+**Rejected:** one Deepgram request over the joined audio at Stop (minutes of upload and wait), an
+overlap window between pieces to match speakers by shared words (a voice silent for a piece
+breaks the chain; 33% more billed audio), a Selector carried across pieces (needs the signature
+stream cached: ~10 MB a piece for a gain of one frame per boundary), joining the video by default
+(gigabytes copied at Stop; `--video copy` does it on request).

@@ -29,6 +29,10 @@ export function containerFor(type: string, hasVideo: boolean): ClipContainer {
       return { videoFile: 'walkthrough.webm', contentType: 'audio/webm' }
     case 'audio/mpeg':
       return { videoFile: 'walkthrough.mp3', contentType: 'audio/mpeg' }
+    case 'video/x-matroska':
+      return { videoFile: 'walkthrough.mkv', contentType: 'video/x-matroska' }
+    case 'audio/x-matroska':
+      return { videoFile: 'walkthrough.mka', contentType: 'audio/x-matroska' }
   }
   if (mime.startsWith('video/')) return { videoFile: 'walkthrough.mp4', contentType: mime }
   if (mime.startsWith('audio/')) return { videoFile: 'walkthrough.m4a', contentType: mime }
@@ -50,6 +54,8 @@ const CONTENT_TYPES: Record<string, string> = {
   webm: 'video/webm',
   mp4: 'video/mp4',
   mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  mka: 'audio/x-matroska',
   m4a: 'audio/mp4',
   mp3: 'audio/mpeg',
   wav: 'audio/wav',

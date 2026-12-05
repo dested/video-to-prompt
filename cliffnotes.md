@@ -1,7 +1,7 @@
 # video-to-prompt — CliffNotes
 
 > Living map of the project. Read this before any coding session.
-> Last updated: 2026-11-29 (1.6.0 untrusted fence). Why → `decisions.md` · log → `updates.md`.
+> Last updated: 2026-12-04 (1.7.0 channels + pieces). Why → `decisions.md` · log → `updates.md`.
 
 ## What this is
 
@@ -14,7 +14,10 @@ the **`vtp` CLI** (any file on disk, ffmpeg + @napi-rs/canvas), the **node entry
 2026-08-06 from Handback's `src/lib/capture/`; v2 (2026-10-15) is meant to become Handback's
 only pipeline (see Status); 1.4 (2026-11-20) adds transcription, the CLI and the node entry;
 1.5 (2026-11-20) adds **offline mode** (`vtp --offline`: Whisper on the local GPU, a local diarizer,
-no network) and batches (`--each`).
+no network) and batches (`--each`); 1.7 (2026-12-04) adds **two-channel audio** (`--channels "Sal,*"`:
+mic left named, call right diarized, bleed dropped) and **recordings in pieces** (`vtp warm <piece>`
+as each closes, then `--continuous` joins them as one take in about a second), for claude-talk's
+tray recorder (W:\code\claude-talk).
 
 **`vtp` is installed in WSL** as `~/.local/bin/vtp` (`exec bun /w/code/video-to-prompt/src/cli/vtp.ts`,
 like `board`). Any agent handed a recording runs `vtp <file> --json`. The Deepgram key is
@@ -74,12 +77,17 @@ src/
                  extractFrames/makeGrids/video/hash, `audioFirst`); `distill` = browserPlatform.
                  Transcriber (id + label, run gets `clip.hash`)/Polisher plug points (a transcriber
                  may return { segments, label, speakers, requestId }); DistillOutput.order maps
-                 takes → clips
+                 takes → clips. Transcriber.channels + MediaPlatform.decodeChannels hand a
+                 transcriber each channel apart (ctx.channels; `audio` is their mix)
+  channels.ts    Pure: ChannelRole ("Sal,*" → named | voices), parseChannels, dropBleed (word match
+                 across channels within 1 s), mixDown
   deepgram.ts    Built-in engine, browser-safe: deepgramParams (nova-3, diarize_model=latest,
                  smart_format, utterances, keyterms, mip_opt_out), zod response schema,
                  linesFromWords (turn/pause/sentence breaks, ranks by talk time),
                  transcriptFromDeepgram, deepgramTranscriber({ apiKey | fetchToken, cached,
-                 onResponse, onHeard, encode }), mintDeepgramToken (exported from ./node only)
+                 onResponse, onHeard, encode, channels }), mintDeepgramToken (exported from ./node
+                 only); transcriptFromChannels (multichannel response → lines per channel, bleed
+                 dropped, per-channel dropUnheard, named voices first) + ChannelVoice
   speakers.ts    speakerStats, rankByTalk, speakerTag (name or S1), nameSpeakers
   outline.ts     chronicOutlines: offline mask of outlines that keep flipping (call speaker border),
                  fed to Selector.push(…, { ignore })
@@ -134,6 +142,12 @@ src/
                  makeGridsNode, canvasReady
     platform.ts  nodePlatform (MediaPlatform<NodeClip>): starts pass 1 at probe, hash for the
                  cache, start time from the file name (timeInName) else mtime − duration
+    pieces.ts    The piece cache (cache/pieces/<key>/: recording.json + frames/ + piece.json):
+                 processPiece/warmPiece (distillWith on one clip, no sheets, then WeSpeaker voiceprints
+                 per diarized voice), quickHash (size + 1 MB start/middle/end), pieceSettings (key)
+    continuous.ts distillContinuous (pieces → one take folder), mergePieces (pure: offsets, frame
+                 renumber + boundary dedupe, cut lines rejoined), linkVoices (pure: names, then
+                 voiceprints greedily, cosine ≥ 0.5), pieceStem
     distill.ts   distillFiles (out folder, Deepgram + FLAC + cache, or `offline` / a shared
                  `transcriber` (FileTranscriber.heard → TakeSummary), video link/copy/none,
                  vtpReportOptions), rebuildFolder + parseSpeakerNames (`vtp name`/`vtp report`)
@@ -151,19 +165,23 @@ src/
                    verbose_json, zod), wordsFromWhisper (tokens → words, drops [Music]/loops/no-speech),
                    chunkBounds (~10 min cuts at the quietest second)
       diarize.ts   diarize (worker thread) + assignSpeakers (pure); diarize-core.ts is the one
-                   sherpa-onnx-node boundary (threshold 0.6, window shift 0.25); diarize-worker.ts
+                   sherpa-onnx-node boundary (threshold 0.6, window shift 0.25; voiceEmbeddings for
+                   piece voiceprints, in-process); diarize-worker.ts
       transcriber.ts localTranscriber: the offline Transcriber (lazy engine shared by a batch, diarizer
                    in parallel, cache space `offline`, label says "speakers not separated (offline)")
       guard.ts     enforceOffline (loopback-only fetch, stacks), offlineChildEnv
-  cli/vtp.ts     The `vtp` bin: main (distill; --offline, --each/--skip-existing NDJSON), name,
+  cli/vtp.ts     The `vtp` bin: main (distill; --offline, --each/--skip-existing NDJSON, --channels,
+                 --continuous), warm <piece>, name,
                  report, doctor [--offline], offline [setup], token; --help each, --json, stderr
                  progress, exit codes 0/1/2/3/130
 test/
   tsconfig.json  Typechecks tests + harness + src (allowImportingTsExtensions, bun types)
   unit/          bun tests: helpers.ts (synthetic signatures, replay), signature/select/report/unheard,
                  deepgram (fake fetch), voices (names, sections), outline, offline (tokens → words,
-                 chunking, speaker assignment, guard)
-  node/          node.test.ts: vtp helpers, `vtp name`, CLI exit codes, ffmpeg end to end;
+                 chunking, speaker assignment, guard), channels (spec, multichannel mapping, bleed,
+                 silent channels, the transcriber's request)
+  node/          pieces.test.ts: mergePieces/linkVoices, CLI checks, warm → --continuous e2e with a
+                 counting fake Deepgram (ffmpeg); node.test.ts: vtp helpers, `vtp name`, CLI exit codes, ffmpeg end to end;
                  offline.test.ts + fake-whisper-server.ts: offline batch/cache/guard/preflight e2e
   browser/       Playwright harness: fixtures.ts (builds the Ledgerly fixture + truth/narration),
                  harness-core.ts/run.ts (distill in headless Chromium; --crop), eval.ts,
@@ -236,6 +254,12 @@ frames and encodes only keepers.
 - **Recorded text is untrusted and renders one-line.** Speech, names, captions and error messages go
   through `oneLine`/`truncate`, so nothing in them can open a heading, a section or forge MANIFEST's
   `--- end of transcripts ---`. A new place that prints recorded text uses them too.
+- **The piece cache key carries the package version.** A piece made by another version is made
+  again (Deepgram's raw answer is still cached, so it costs no billing). A new setting that changes
+  a piece's result goes into `pieceSettings`.
+- **`--continuous` takes pieces in the order given**, not by mtime; the joined take's frame
+  filenames carry the joined clock. Without `--video copy` there is no video in rec-01; the report
+  points at the pieces (so `vtp name` on that folder lists the video as "(not copied)").
 - **recording.json round-trips.** `buildRecordingJson` → `readRecordingJson` → `buildReport` must
   equal the in-memory report (unit-tested). A new field the report reads needs writing too.
 
@@ -270,6 +294,10 @@ frames and encodes only keepers.
   (the tag also carries 1.5.0, which was never tagged). Handback's own fence shipped the same day
   (its 933c54f, live); it still pins v1.3.1, so its downloaded report.md has no fence paragraph until
   it moves to v1.6.0 (pass `boundary: ''` for the brief, which has its own TRUST line).
+- **Done (2026-12-04)**: 1.7.0, `--channels`, `vtp warm`, `--continuous` for claude-talk. E2E media
+  and outputs in `W:\junk\video-to-prompt\2026-12-04-channels\` (flite voices, 4 × 1-min NVENC
+  pieces): warmed join 0.5-0.7 s, cold 12.4 s. Not yet seen on a real meeting (real bleed, real
+  voices across an hour). Offline + `--channels` refused (exit 1). The piece cache is never pruned.
 - **Open**: recorder chrome (Handback's side panel, floating bar) still causes noise frames on
   real clips; an `ignore`-regions option waits for Handback to pass its own geometry.
 - **Open**: Deepgram's diarizer merges voices that share a room mic (Sal's call: 2 voices for ~4

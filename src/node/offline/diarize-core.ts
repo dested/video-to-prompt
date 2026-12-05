@@ -105,3 +105,77 @@ export async function runDiarizer(input: unknown): Promise<Turn[]> {
     throw new Error(`the diarizer wants ${sd.sampleRate} Hz audio, not 16000`)
   return turnsSchema.parse(sd.process(job.audio)).sort((a, b) => a.start - b.start)
 }
+
+// ── voice embeddings (1.7+): the same WeSpeaker model, one vector per voice ──
+
+interface SherpaStream {
+  acceptWaveform(input: { samples: Float32Array; sampleRate: number }): void
+  inputFinished(): void
+}
+
+interface SherpaExtractor {
+  createStream(): SherpaStream
+  compute(stream: SherpaStream, enableExternalBuffer?: boolean): unknown
+}
+
+const extractorModule = z.object({
+  SpeakerEmbeddingExtractor: z.custom<new (config: unknown) => SherpaExtractor>(
+    (v) => typeof v === 'function'
+  ),
+})
+
+const extractors = new Map<string, Promise<SherpaExtractor>>()
+
+async function extractorFor(model: string): Promise<SherpaExtractor> {
+  let made = extractors.get(model)
+  if (!made) {
+    made = loadSherpaRoot().then((root) => {
+      const parsed = extractorModule.safeParse(root)
+      if (!parsed.success)
+        throw new MissingDependencyError(
+          'sherpa-onnx-node has no SpeakerEmbeddingExtractor',
+          DIARIZER_HINT
+        )
+      return new parsed.data.SpeakerEmbeddingExtractor({ model, numThreads: 4, debug: 0 })
+    })
+    made.catch(() => extractors.delete(model))
+    extractors.set(model, made)
+  }
+  return made
+}
+
+async function loadSherpaRoot(): Promise<unknown> {
+  const specifier = 'sherpa-onnx-node'
+  try {
+    const mod: unknown = await import(specifier)
+    return typeof mod === 'object' && mod && 'default' in mod ? mod.default : mod
+  } catch (error) {
+    throw new MissingDependencyError(
+      `sherpa-onnx-node isn't installed (${error instanceof Error ? error.message : String(error)})`,
+      DIARIZER_HINT
+    )
+  }
+}
+
+/**
+ * One WeSpeaker embedding (unit length) per clip of 16 kHz audio: a voice's
+ * fingerprint, for telling whether two voices heard in different files are
+ * the same person. In this thread: ~60 ms per 3 s on the CPU.
+ */
+export async function voiceEmbeddings(
+  model: string,
+  clips: Float32Array[]
+): Promise<Float32Array[]> {
+  const ex = await extractorFor(model)
+  return clips.map((samples) => {
+    const stream = ex.createStream()
+    stream.acceptWaveform({ samples, sampleRate: 16000 })
+    stream.inputFinished()
+    const raw = ex.compute(stream, false)
+    const vec = raw instanceof Float32Array ? Float32Array.from(raw) : new Float32Array(0)
+    let norm = 0
+    for (const v of vec) norm += v * v
+    norm = Math.sqrt(norm) || 1
+    return vec.map((v) => v / norm)
+  })
+}

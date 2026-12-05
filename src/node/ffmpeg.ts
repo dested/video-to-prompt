@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
+import { rmSync, writeFileSync } from 'node:fs'
 import type { Readable } from 'node:stream'
 import { z } from 'zod'
 import { throwIfAborted } from '../cancel.js'
@@ -104,6 +105,7 @@ const probeSchema = z.object({
         width: z.number().optional(),
         height: z.number().optional(),
         duration: z.string().optional(),
+        channels: z.number().optional(),
         disposition: z.object({ attached_pic: z.number().optional() }).optional(),
         tags: z.record(z.string(), z.string()).optional(),
         side_data_list: z.array(z.object({ rotation: z.number().optional() })).optional(),
@@ -124,6 +126,8 @@ export interface NodeProbe {
   height: number
   videoCodec?: string
   audioCodec?: string
+  /** The first audio stream's channel count (1.7+); 0 without audio. */
+  audioChannels: number
 }
 
 export async function probeFile(path: string, signal?: AbortSignal): Promise<NodeProbe> {
@@ -165,6 +169,7 @@ export async function probeFile(path: string, signal?: AbortSignal): Promise<Nod
     durationMs: Math.round(seconds * 1000),
     hasVideo: Boolean(video && w && h),
     hasAudio: Boolean(audio),
+    audioChannels: audio ? (audio.channels ?? 1) : 0,
     width: sideways ? h : w,
     height: sideways ? w : h,
     ...(video?.codec_name ? { videoCodec: video.codec_name } : {}),
@@ -247,8 +252,91 @@ export async function decodeAudioFile(
   return pcm.length && peak >= SILENCE_FLOOR ? pcm.slice() : null
 }
 
-/** 16 kHz mono PCM → FLAC: lossless, about half the size of the WAV. */
-export async function encodeFlac(audio: Float32Array, signal?: AbortSignal): Promise<Buffer> {
+/**
+ * 16 kHz Float32, each channel of the first audio stream on its own (1.7+).
+ * Null when no channel rises above silence.
+ */
+export async function decodeAudioChannels(
+  path: string,
+  durationMs: number,
+  count: number,
+  signal?: AbortSignal
+): Promise<Float32Array[] | null> {
+  const child = launch(
+    FFMPEG,
+    [
+      '-v',
+      'error',
+      '-nostdin',
+      '-i',
+      path,
+      '-map',
+      '0:a:0',
+      '-vn',
+      '-ac',
+      String(count),
+      '-ar',
+      String(AUDIO_RATE),
+      '-f',
+      'f32le',
+      'pipe:1',
+    ],
+    3
+  )
+  let out = new Float32Array(Math.ceil(((durationMs + 2000) / 1000) * AUDIO_RATE) * count)
+  let written = 0
+  let carry: Buffer = Buffer.alloc(0)
+  const read = (async () => {
+    if (!child.stdout) return
+    for await (const chunk of chunksOf(child.stdout)) {
+      const buf: Buffer = carry.length ? Buffer.concat([carry, chunk]) : chunk
+      const usable = buf.length - (buf.length % 4)
+      const n = usable / 4
+      if (written + n > out.length) {
+        const grown = new Float32Array(Math.ceil((written + n) * 1.25))
+        grown.set(out.subarray(0, written))
+        out = grown
+      }
+      for (let i = 0; i < n; i++) out[written + i] = buf.readFloatLE(i * 4)
+      written += n
+      carry = buf.subarray(usable)
+    }
+  })()
+  await Promise.all([read, finished(child, 'ffmpeg', signal)])
+  const frames = Math.floor(written / count)
+  const channels = Array.from({ length: count }, () => new Float32Array(frames))
+  let peak = 0
+  for (let i = 0; i < frames; i++) {
+    for (let c = 0; c < count; c++) {
+      const v = out[i * count + c] ?? 0
+      const ch = channels[c]
+      if (ch) ch[i] = v
+      if (Math.abs(v) > peak) peak = Math.abs(v)
+    }
+  }
+  return frames && peak >= SILENCE_FLOOR ? channels : null
+}
+
+/**
+ * 16 kHz PCM → FLAC: lossless, about half the size of the WAV. With
+ * `channels`, those are interleaved into one multichannel file and `audio` is
+ * ignored.
+ */
+export async function encodeFlac(
+  audio: Float32Array,
+  signal?: AbortSignal,
+  channels?: Float32Array[]
+): Promise<Buffer> {
+  const count = channels?.length ?? 1
+  let pcm = audio
+  if (channels && channels.length > 1) {
+    const frames = Math.max(...channels.map((c) => c.length))
+    pcm = new Float32Array(frames * count)
+    for (let i = 0; i < frames; i++)
+      for (let c = 0; c < count; c++) pcm[i * count + c] = channels[c]?.[i] ?? 0
+  } else if (channels?.[0]) {
+    pcm = channels[0]
+  }
   const child = launch(
     FFMPEG,
     [
@@ -259,7 +347,7 @@ export async function encodeFlac(audio: Float32Array, signal?: AbortSignal): Pro
       '-ar',
       String(AUDIO_RATE),
       '-ac',
-      '1',
+      String(count),
       '-i',
       'pipe:0',
       '-c:a',
@@ -275,7 +363,7 @@ export async function encodeFlac(audio: Float32Array, signal?: AbortSignal): Pro
   const stdin = child.stdin
   if (stdin) {
     stdin.on('error', () => undefined)
-    stdin.end(Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength))
+    stdin.end(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength))
   }
   const [flac] = await Promise.all([out, done])
   return flac
@@ -496,5 +584,48 @@ export async function readCandidates(
       }
     }
     await exit
+  }
+}
+
+// ── pieces ───────────────────────────────────────────────────────────────
+
+/**
+ * Files recorded as consecutive pieces of one recording, joined into one
+ * without re-encoding (ffmpeg's concat demuxer, stream copy). `list` is where
+ * the playlist goes; it's removed after.
+ */
+export async function concatMedia(
+  paths: string[],
+  dest: string,
+  list: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const quote = (p: string) => `'${p.replace(/'/g, "'\\''")}'`
+  writeFileSync(list, `ffconcat version 1.0\n${paths.map((p) => `file ${quote(p)}`).join('\n')}\n`)
+  try {
+    const child = launch(
+      FFMPEG,
+      [
+        '-v',
+        'error',
+        '-nostdin',
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        list,
+        '-map',
+        '0',
+        '-c',
+        'copy',
+        dest,
+      ],
+      3
+    )
+    await finished(child, 'ffmpeg', signal)
+  } finally {
+    rmSync(list, { force: true })
   }
 }

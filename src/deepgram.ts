@@ -1,9 +1,11 @@
 import { z } from 'zod'
-import { encodeWav, SAMPLE_RATE } from './audio.js'
+import { encodeWav, encodeWavChannels, SAMPLE_RATE } from './audio.js'
 import { throwIfAborted } from './cancel.js'
+import { channelsSpec, dropBleed, type ChannelRole } from './channels.js'
 import type { Heard, Transcriber } from './distill.js'
 import { rankByTalk, speakerStats } from './speakers.js'
 import type { Speaker, TranscriptSegment } from './types.js'
+import { dropUnheard } from './unheard.js'
 
 /**
  * The built-in speech engine: Deepgram's pre-recorded API, one request per
@@ -50,6 +52,8 @@ export interface DeepgramOptions {
    * March 2026 for pay-as-you-go and Growth plans).
    */
   mipOptOut?: boolean
+  /** Transcribe each channel on its own (1.7+): `multichannel=true`. */
+  multichannel?: boolean
 }
 
 /** The query string for one pre-recorded request. */
@@ -63,6 +67,7 @@ export function deepgramParams(opts: DeepgramOptions = {}): URLSearchParams {
   q.set('paragraphs', 'true')
   if (opts.diarize ?? true) q.set('diarize_model', 'latest')
   if (opts.mipOptOut ?? true) q.set('mip_opt_out', 'true')
+  if (opts.multichannel) q.set('multichannel', 'true')
   for (const term of cleanKeyterms(opts.keyterms)) q.append('keyterm', term)
   return q
 }
@@ -168,6 +173,21 @@ export function matchKeytermCase(text: string, keyterms: string[] = []): string 
   return out
 }
 
+/**
+ * The speech model that answered. A response can list helpers beside it (a
+ * multichannel one names an "entity-detector" first): the speech model is the
+ * one with an architecture, else the first of `models`, else any.
+ */
+function speechModel(res: DeepgramResponse): z.infer<typeof modelInfo> | undefined {
+  const all = res.metadata.model_info ?? {}
+  const first = res.metadata.models?.[0]
+  return (
+    Object.values(all).find((m) => m.arch) ??
+    (first ? all[first] : undefined) ??
+    Object.values(all)[0]
+  )
+}
+
 /** Words → the format's lines and voices. The one mapping every caller uses. */
 export function transcriptFromDeepgram(
   res: DeepgramResponse,
@@ -177,7 +197,7 @@ export function transcriptFromDeepgram(
   const segments = linesFromWords(words).map((seg) =>
     opts.keyterms?.length ? { ...seg, text: matchKeytermCase(seg.text, opts.keyterms) } : seg
   )
-  const info = Object.values(res.metadata.model_info ?? {})[0]
+  const info = speechModel(res)
   const arch = info?.arch ?? info?.name ?? DEEPGRAM_MODEL
   const diarized = segments.some((s) => s.speaker !== undefined)
   return {
@@ -190,12 +210,134 @@ export function transcriptFromDeepgram(
   }
 }
 
+/** One voice of a channelled transcript: the id its lines carry, and where it was heard. */
+export interface ChannelVoice {
+  id: number
+  /** 0-based channel. */
+  channel: number
+  /** Set for a channel the spec named: the one voice on it. */
+  name?: string
+}
+
+export interface ChannelTranscript extends DeepgramTranscript {
+  voices: ChannelVoice[]
+  /** Words dropped from named channels as bleed (their mic heard another channel). */
+  bleedWords: number
+}
+
+/** Raw voice ids, before ranking: a named channel is one voice, a diarized one is one per speaker. */
+const rawVoice = (channel: number, speaker: number | undefined, named: boolean): number =>
+  named ? (channel + 1) * 1000 : (channel + 1) * 1000 + 1 + (speaker ?? 0)
+
+/**
+ * A multichannel response (`multichannel=true`) → one transcript. Each
+ * channel is read as its `roles` entry says: a named channel's words are all
+ * that person's (minus bleed: words another channel said at the same moment,
+ * picked up by an open mic); a `*` channel's voices are the diarizer's. A
+ * channel with nothing on it adds nothing. With `audio` (each channel's
+ * 16 kHz PCM), every line is also checked against its own channel's sound
+ * (dropUnheard), so a silent channel can't invent a voice.
+ *
+ * Voice ids: the named channels first, in channel order (so "Sal" is S1 in
+ * every take he spoke in), then the diarized voices, most talk first. Only
+ * voices with a line get an id.
+ */
+export function transcriptFromChannels(
+  res: DeepgramResponse,
+  roles: ChannelRole[],
+  opts: { keyterms?: string[]; audio?: Float32Array[]; sampleRate?: number } = {}
+): ChannelTranscript {
+  const heard = roles.map((_, c) => res.results.channels[c]?.alternatives[0]?.words ?? [])
+  let bleedWords = 0
+  const words = heard.map((own, c) => {
+    if (roles[c]?.kind !== 'named') return own
+    const other = heard.flatMap((w, d) => (d === c ? [] : w))
+    const { kept, dropped } = dropBleed(own, other)
+    bleedWords += dropped
+    return kept
+  })
+
+  // Lines per channel, voices still raw; each channel's lines judged against its own sound.
+  const raw: TranscriptSegment[] = []
+  for (const [c, role] of roles.entries()) {
+    const named = role.kind === 'named'
+    const tagged = (words[c] ?? []).map((w) => ({ ...w, speaker: rawVoice(c, w.speaker, named) }))
+    const identity = new Map(tagged.map((w) => [w.speaker, w.speaker]))
+    let lines = linesFromWords(tagged, { rank: identity })
+    const sound = opts.audio?.[c]
+    if (sound) lines = dropUnheard(lines, sound, opts.sampleRate ?? SAMPLE_RATE)
+    raw.push(...lines)
+  }
+
+  // Ids: named channels in channel order, then the diarized voices by talk time.
+  const ids = new Map<number, number>()
+  const voices: ChannelVoice[] = []
+  const spoke = new Set(raw.map((l) => l.speaker))
+  for (const [c, role] of roles.entries()) {
+    const key = rawVoice(c, undefined, true)
+    if (role.kind !== 'named' || !spoke.has(key)) continue
+    ids.set(key, ids.size + 1)
+    voices.push({ id: ids.size, channel: c, name: role.name })
+  }
+  const talk = new Map<number, number>()
+  const first = new Map<number, number>()
+  for (const l of raw) {
+    if (l.speaker === undefined || ids.has(l.speaker)) continue
+    talk.set(l.speaker, (talk.get(l.speaker) ?? 0) + (l.d ?? 0))
+    if (!first.has(l.speaker)) first.set(l.speaker, l.t)
+  }
+  for (const [key] of rankByTalk(talk, first)) {
+    ids.set(key, ids.size + 1)
+    voices.push({ id: ids.size, channel: Math.floor(key / 1000) - 1 })
+  }
+
+  const segments = raw
+    .map((l, order) => ({ l, order }))
+    .sort((a, b) => a.l.t - b.l.t || a.order - b.order)
+    .map(({ l }) => {
+      const id = l.speaker === undefined ? undefined : ids.get(l.speaker)
+      const { speaker: _raw, ...rest } = l
+      const text = opts.keyterms?.length ? matchKeytermCase(rest.text, opts.keyterms) : rest.text
+      return id === undefined ? { ...rest, text } : { ...rest, text, speaker: id }
+    })
+  const known = voices.flatMap((v) => (v.name ? [{ id: v.id, name: v.name }] : []))
+  const info = speechModel(res)
+  const arch = info?.arch ?? info?.name ?? DEEPGRAM_MODEL
+  return {
+    segments,
+    speakers: speakerStats(segments, known),
+    requestId: res.metadata.request_id,
+    durationMs: Math.round((res.metadata.duration ?? 0) * 1000),
+    label: `Deepgram ${arch}, ${channelsLabel(roles)}`,
+    ...(info?.name ? { model: info.version ? `${info.name} ${info.version}` : info.name } : {}),
+    voices,
+    bleedWords,
+  }
+}
+
+/** "channel 1 is Sal; channel 2's voices told apart by its diarizer" (channels counted from 1). */
+export function channelsLabel(roles: ChannelRole[]): string {
+  return roles
+    .map((r, c) =>
+      r.kind === 'named'
+        ? `channel ${c + 1} is ${r.name}`
+        : `channel ${c + 1}'s voices told apart by its diarizer`
+    )
+    .join('; ')
+}
+
 /**
  * Words into lines a person reads and a frame can be pinned to: a line never
  * spans two voices or a long pause, closes at a sentence end once it has some
  * substance, and never runs past HARD_MAX_MS. Voices are ranked by talk time.
  */
-export function linesFromWords(words: DeepgramWord[]): TranscriptSegment[] {
+export function linesFromWords(
+  words: DeepgramWord[],
+  opts: {
+    /** Raw speaker id → the id lines carry. Default: ranked by talk time. Ids it lacks stay as they are. */
+    rank?: Map<number, number>
+  } = {}
+): TranscriptSegment[] {
   const talk = new Map<number, number>()
   const firstHeard = new Map<number, number>()
   for (const w of words) {
@@ -203,7 +345,7 @@ export function linesFromWords(words: DeepgramWord[]): TranscriptSegment[] {
     talk.set(w.speaker, (talk.get(w.speaker) ?? 0) + Math.max(0, w.end - w.start))
     if (!firstHeard.has(w.speaker)) firstHeard.set(w.speaker, w.start)
   }
-  const rank = rankByTalk(talk, firstHeard)
+  const rank = opts.rank ?? rankByTalk(talk, firstHeard)
 
   const out: TranscriptSegment[] = []
   let run: DeepgramWord[] = []
@@ -219,7 +361,8 @@ export function linesFromWords(words: DeepgramWord[]): TranscriptSegment[] {
     if (text) {
       const t = Math.round(first.start * 1000)
       const seg: TranscriptSegment = { t, d: Math.max(1, Math.round(last.end * 1000) - t), text }
-      const speaker = first.speaker === undefined ? undefined : rank.get(first.speaker)
+      const speaker =
+        first.speaker === undefined ? undefined : (rank.get(first.speaker) ?? first.speaker)
       if (speaker !== undefined) seg.speaker = speaker
       out.push(seg)
     }
@@ -272,8 +415,23 @@ export interface DeepgramTranscriberOptions extends DeepgramOptions {
    * before the upload, so a 60 s token is plenty.
    */
   fetchToken?: (signal?: AbortSignal) => Promise<string>
-  /** The audio's wire format. Default: 16-bit PCM WAV (every browser can make one). */
-  encode?: (audio: Float32Array, sampleRate: number) => Promise<EncodedAudio>
+  /**
+   * The audio's wire format. Default: 16-bit PCM WAV (every browser can make
+   * one). With `channels`, the third argument holds each channel and the
+   * encoding must keep them apart (`audio` is their mix).
+   */
+  encode?: (
+    audio: Float32Array,
+    sampleRate: number,
+    channels?: Float32Array[]
+  ) => Promise<EncodedAudio>
+  /**
+   * What each channel of the recording holds (1.7+): `parseChannels("Sal,*")`.
+   * The request becomes `multichannel=true`, the platform hands the channels
+   * over separately, and the transcript is built per channel (bleed dropped
+   * from named ones). Absent: the mix, as always.
+   */
+  channels?: ChannelRole[]
   /** Answer from here instead of asking Deepgram (a cache). Return null to ask. */
   cached?: (key: string | undefined) => Promise<unknown>
   /** Every fresh response, raw, for a cache to keep. */
@@ -289,6 +447,10 @@ export type DeepgramHeard = Extract<Heard, { segments: TranscriptSegment[] }> & 
   requestId: string
   billedMs: number
   fromCache: boolean
+  /** With `channels`: which channel each voice was heard on, and the named ones' names. */
+  voices?: ChannelVoice[]
+  /** With `channels`: words dropped from named channels as bleed. */
+  bleedWords?: number
 }
 
 /**
@@ -301,11 +463,25 @@ export function deepgramTranscriber(opts: DeepgramTranscriberOptions): Transcrib
     throw new Error('deepgramTranscriber needs apiKey (server/CLI) or fetchToken (browser)')
   }
   const model = opts.model ?? DEEPGRAM_MODEL
+  const roles = opts.channels
   return {
     id: 'deepgram',
     label: `Deepgram ${model}`,
+    ...(roles ? { channels: roles.length } : {}),
     run: async (audio, ctx) => {
-      const heard = await runDeepgram(audio, ctx.sampleRate, opts, ctx.clip?.hash, ctx.signal)
+      if (roles && ctx.channels?.length !== roles.length) {
+        throw new Error(
+          `the channel spec "${channelsSpec(roles)}" names ${roles.length} channel(s), but the audio came with ${ctx.channels?.length ?? 1}`
+        )
+      }
+      const heard = await runDeepgram(
+        audio,
+        ctx.sampleRate,
+        opts,
+        ctx.clip?.hash,
+        ctx.signal,
+        roles ? ctx.channels : undefined
+      )
       opts.onHeard?.(heard, ctx.clip)
       ctx.onProgress(1)
       return heard
@@ -318,36 +494,50 @@ async function runDeepgram(
   sampleRate: number,
   opts: DeepgramTranscriberOptions,
   key: string | undefined,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  channels?: Float32Array[]
 ): Promise<DeepgramHeard> {
-  const hit = opts.cached ? await opts.cached(key) : null
-  if (hit) {
-    const t = transcriptFromDeepgram(parseDeepgram(hit), opts)
-    return { ...heardOf(t), fromCache: true }
+  const roles = opts.channels
+  const read = (raw: unknown): DeepgramTranscript | ChannelTranscript => {
+    const res = parseDeepgram(raw)
+    return roles
+      ? transcriptFromChannels(res, roles, {
+          ...(opts.keyterms ? { keyterms: opts.keyterms } : {}),
+          ...(channels ? { audio: channels, sampleRate } : {}),
+        })
+      : transcriptFromDeepgram(res, opts)
   }
+  const hit = opts.cached ? await opts.cached(key) : null
+  if (hit) return { ...heardOf(read(hit)), fromCache: true }
   throwIfAborted(signal)
-  const encoded = await (opts.encode ?? wavBody)(audio, sampleRate)
-  const raw = await requestDeepgram(encoded, opts, signal)
-  const t = transcriptFromDeepgram(parseDeepgram(raw), opts)
+  const encoded = await (opts.encode ?? wavBody)(audio, sampleRate, channels)
+  const raw = await requestDeepgram(encoded, { ...opts, multichannel: Boolean(roles) }, signal)
+  const t = read(raw)
   await opts.onResponse?.(raw, key)
   return { ...heardOf(t), fromCache: false }
 }
 
-function heardOf(t: DeepgramTranscript): Omit<DeepgramHeard, 'fromCache'> {
+function heardOf(t: DeepgramTranscript | ChannelTranscript): Omit<DeepgramHeard, 'fromCache'> {
   return {
     segments: t.segments,
     label: t.label,
     speakers: t.speakers,
     requestId: t.requestId,
     billedMs: t.durationMs,
+    ...('voices' in t ? { voices: t.voices, bleedWords: t.bleedWords } : {}),
   }
 }
 
-async function wavBody(audio: Float32Array, sampleRate: number): Promise<EncodedAudio> {
+async function wavBody(
+  audio: Float32Array,
+  sampleRate: number,
+  channels?: Float32Array[]
+): Promise<EncodedAudio> {
   // encodeWav writes distill's rate; anything else needs the caller's own `encode`.
   if (sampleRate !== SAMPLE_RATE)
     throw new Error(`WAV encoding expects ${SAMPLE_RATE} Hz audio, got ${sampleRate}`)
-  return { body: encodeWav(audio), contentType: 'audio/wav' }
+  const body = channels ? encodeWavChannels(channels) : encodeWav(audio)
+  return { body, contentType: 'audio/wav' }
 }
 
 /** POST the audio; retry what's worth retrying; say what to do about the rest. */

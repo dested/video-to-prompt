@@ -1,4 +1,5 @@
 import { decodeMono, SAMPLE_RATE } from './audio.js'
+import { mixDown } from './channels.js'
 import { dropUnheard } from './unheard.js'
 import { CancelledError, isCancelled } from './cancel.js'
 import { containerFor, contentTypeFor } from './container.js'
@@ -46,7 +47,7 @@ import type {
 const MIN_SPAN_MS = 1000
 
 /** "03 · 0:05", plus how long it lasted when the state didn't stick. Times are the report's (walkthrough) clock. */
-function tileLabel(frame: RecordingFrame, axisStart: number): string {
+export function tileLabel(frame: RecordingFrame, axisStart: number): string {
   const held =
     frame.transient && frame.held !== undefined
       ? ` · gone after ${(frame.held / 1000).toFixed(1)} s`
@@ -82,6 +83,8 @@ export type TranscribeFn = (
     signal?: AbortSignal
     /** Which clip this is (1.4+). `hash` is a content hash when the platform computed one: a cache key. */
     clip?: { name: string; index: number; hash?: string }
+    /** Each channel on its own, at `sampleRate` (1.7+), when the transcriber asked (`channels`). `audio` is their mix. */
+    channels?: Float32Array[]
   }
 ) => Promise<Heard | null>
 
@@ -90,6 +93,12 @@ export interface Transcriber {
   id: TranscriberId
   /** How the report names it where it says who wrote the words (e.g. "Whisper large-v3-turbo, hosted"). Default: the id. A label `run` returns wins. */
   label?: string
+  /**
+   * How many channels it wants apart (1.7+): the platform decodes the clip's
+   * channels separately and `run` gets them in `ctx.channels`. Absent: the
+   * mono mix only.
+   */
+  channels?: number
   run: TranscribeFn
 }
 
@@ -154,6 +163,12 @@ export interface MediaPlatform<C> {
   probe(clip: C, signal?: AbortSignal): Promise<{ durationMs: number; hasVideo: boolean }>
   /** 16 kHz mono, or null when there is no audible audio. */
   decodeAudio(clip: C, signal?: AbortSignal): Promise<Float32Array | null>
+  /**
+   * 16 kHz, each of the clip's first `count` channels on its own (1.7+), or
+   * null when none is audible. Needed only by a transcriber that asks for
+   * channels; throw when the clip has a different number.
+   */
+  decodeChannels?(clip: C, count: number, signal?: AbortSignal): Promise<Float32Array[] | null>
   extractFrames(clip: C, durationMs: number, opts: ExtractOptions): Promise<PlatformFrames>
   makeGrids(frames: GridFrame[], opts: GridOptions): Promise<Blob[]>
   /** The take's own video, when it travels in the file set. */
@@ -296,7 +311,20 @@ export async function distillWith<C>(
     let requestId: string | undefined
     if (opts.transcriber) {
       report('audio', i, -1, label)
-      let audio = await platform.decodeAudio(entry.clip, opts.signal)
+      const wanted = opts.transcriber.channels
+      let channels: Float32Array[] | null = null
+      if (wanted && !platform.decodeChannels) {
+        throw new Error(
+          `the transcriber wants ${wanted} channels apart, and this platform can only hand over the mix`
+        )
+      }
+      if (wanted)
+        channels = (await platform.decodeChannels?.(entry.clip, wanted, opts.signal)) ?? null
+      let audio = channels
+        ? mixDown(channels)
+        : wanted
+          ? null
+          : await platform.decodeAudio(entry.clip, opts.signal)
       if (audio) {
         report('transcribe', i, 0, label)
         const hash = await platform.hash?.(entry.clip, opts.signal)
@@ -305,6 +333,7 @@ export async function distillWith<C>(
           signal: opts.signal,
           onProgress: (fraction) => report('transcribe', i, fraction, label),
           clip: { name: facts.name, index, ...(hash ? { hash } : {}) },
+          ...(channels ? { channels } : {}),
         })
         if (heard) {
           transcribed = true
@@ -319,6 +348,7 @@ export async function distillWith<C>(
         }
         // Megabytes per minute of clip; the frames below need the room.
         audio = null
+        channels = null
       }
     }
     stop()
